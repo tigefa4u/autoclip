@@ -1,5 +1,10 @@
 min_version = "2026.11.0"
 
+[env]
+# Backend LLM provider for desktop dev runs; the key itself comes from
+# $DEEPSEEK_API_KEY in the user environment (see backend/core/llm_manager.py).
+LLM_PROVIDER = "deepseek"
+
 [tools]
 ffmpeg = "9.1.0"
 node = "20.20.2"
