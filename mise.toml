@@ -1,0 +1,8 @@
+min_version = "2026.11.0"
+
+[tools]
+ffmpeg = "9.1.0"
+node = "20.20.2"
+python = "3.13.13"
+rust = "1.100.0"
+tauri-cli = "2.12.5"
