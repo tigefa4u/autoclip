@@ -19,6 +19,16 @@ pkg-config --exists glib-2.0       && echo OK
 pkg-config --exists ayatana-appindicator3-0.1 && echo OK   # tray icon
 ```
 
+WebKit's media pipeline also needs the GStreamer plugin set; without it any
+`<video>` load aborts the `WebKitWebProcess` (see §8). Arch package names are
+`gst-*`, not Debian's `gstreamer-plugins-*`:
+
+```bash
+gst-inspect-1.0 autoaudiosink >/dev/null && echo OK   # audio sink (gst-plugins-good)
+gst-inspect-1.0 qtdemux      >/dev/null && echo OK    # MP4/MOV demuxer
+sudo pacman -S --needed gst-plugins-good gst-plugins-bad gst-plugins-ugly gst-libav
+```
+
 ## 2. Toolchain via mise
 
 Everything is user-level via mise (never sudo). The project pins the same
@@ -130,12 +140,27 @@ reach the backend process (check you launched through `mise x` with
 
 ## 8. Known dev-mode quirks
 
-- **Example cover 404**: vite's `server.fs.allow` is `frontend/` only, so
-  `backend/assets/example/cover.jpg` is refused — the example cover image
-  doesn't render in dev mode. Cosmetic.
+- **Example cover 404**: `frontend/vite.config.ts` sets no `server.fs.allow`,
+  so Vite's inferred workspace root (`frontend/`, the nearest `package.json`)
+  is the only allowed root and `backend/assets/example/cover.jpg` is refused —
+  the example cover doesn't render in dev mode. Cosmetic.
 - **Harmless warnings**: `@tauri-apps/api/dialog` in `optimizeDeps.include`
   (resolves on first page load), stale browserslist data, `chrono` unused
   dependency, dead-code warning in `src/power.rs`.
+- **Video load kills the webview (SIGABRT)**: with only `gstreamer` +
+  `gst-plugins-base` installed, loading any `<video>` — the import page's
+  duration probe (`CreativeImport.tsx` builds a `<video preload="metadata">`
+  from the picked file), project thumbnails, the results player — logs
+  `GStreamer element autoaudiosink not found`, then `g_signal_connect_data:
+  assertion 'G_TYPE_CHECK_INSTANCE (instance)' failed`, and aborts the
+  `WebKitWebProcess`. The window goes blank with a "Process crashed:
+  WebKitWebProcess" toast; the host process keeps running. This is a missing
+  system dependency, not an app bug: install the plugin set from §1 and
+  relaunch. Dumps: `coredumpctl list --since -1h`, then
+  `coredumpctl info <pid>`; the crash site is `libwebkit2gtk-4.1` right after
+  `abort()`. Note the pre-install signature is easy to misread as a file-picker
+  crash: it fires *after* the file is selected, once the probe video element
+  loads.
 - **Port 3000 in use**: vite fails to start; kill the stale process
   (`kill` the vite pid from `ss -tlnp | grep :3000`).
 - **Restart flow**: stop the `cargo tauri dev` process (it cascades to the
