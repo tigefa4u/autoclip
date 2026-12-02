@@ -36,6 +36,17 @@ import BatchVideoImport, { batchSession } from './BatchVideoImport'
 import './studio.css'
 import './quick-output.css'
 
+// WebKitGTK's file chooser filters by MIME type only — it passes acceptMIMETypes
+// to GtkFileFilter and ignores bare extensions, so `.mkv`/`.avi`/… were hidden
+// while only video/mp4 showed. List every accepted container's content type;
+// the extensions stay for pickers that use them (browsers, macOS, Windows).
+const VIDEO_FILE_ACCEPT = [
+  'video/mp4', 'video/webm', 'video/quicktime',
+  'video/x-matroska', 'video/x-msvideo', 'video/x-m4v', 'video/x-flv',
+  'video/mp2t', 'video/MP2T', 'video/mpeg', 'video/x-ms-asf', 'video/x-ms-wmv',
+  '.mkv', '.avi', '.m4v', '.flv', '.ts', '.mts', '.m2ts', '.mpg', '.mpeg', '.wmv',
+].join(',')
+
 function validationHint(check?: ReadinessCheck | null) {
   if (check?.code === 'model_validation_failed') return t('型号 {{model}} 未通过校验，请更换型号或重新测试。', { model: check.label || '' })
   if (check?.code === 'validation_failed') return t('模型连接未通过校验。请到「设置 → 服务商与模型」按提示改密钥或地址后再生成。')
@@ -738,7 +749,7 @@ export default function CreativeImport({ onImported, blocked = false, onBlocked,
           <p className="ac-dropzone-hint">{t('batchImport.dropHint')}</p>
           <label className="studio-field ac-dropzone-field"><span className="studio-sr">{t("视频链接")}</span><textarea placeholder={t("粘贴 B 站或 YouTube 视频链接")} value={url} onChange={event => { setPending(null); clearPreview(); setUrl(event.target.value); if (event.target.value) { setFile(null); setSource('link') } }} onBlur={event => { const value = event.target.value.trim(); if (importUrlKind(value)) void runInspect(value, 'blur') }} disabled={busy}/></label>
           {file && <p className="ac-dropzone-file"><span>{file.name}</span><button type="button" className="studio-link" disabled={busy} onClick={() => setFile(null)}>{t('移除')}</button></p>}
-          <label className="studio-link ac-dropzone-file-label">{t('batchImport.choose')}<input type="file" multiple aria-label={t("视频文件")} accept="video/mp4,video/webm,video/quicktime,.mkv,.avi,.m4v,.flv,.ts,.mts,.m2ts,.mpg,.mpeg,.wmv" disabled={busy} onChange={event => { const picked = [...(event.target.files || [])]; event.target.value = ''; pickVideos(picked) }}/></label>
+          <label className="studio-link ac-dropzone-file-label">{t('batchImport.choose')}<input type="file" multiple aria-label={t("视频文件")} accept={VIDEO_FILE_ACCEPT} disabled={busy} onChange={event => { const picked = [...(event.target.files || [])]; event.target.value = ''; pickVideos(picked) }}/></label>
         </div>}
         <div style={{ marginTop: 10 }}>{replayPicker}</div>
       </> : <>
@@ -753,7 +764,7 @@ export default function CreativeImport({ onImported, blocked = false, onBlocked,
           : source === 'file' ? (
             <div className="studio-file">
               <input type="file" multiple hidden ref={videoInput} aria-label={t('视频文件')}
-                accept="video/mp4,video/webm,video/quicktime,.mkv,.avi,.m4v,.flv,.ts,.mts,.m2ts,.mpg,.mpeg,.wmv" disabled={busy}
+                accept={VIDEO_FILE_ACCEPT} disabled={busy}
                 onChange={event => {
                   const picked = [...(event.currentTarget.files || [])]
                   event.currentTarget.value = ''
