@@ -19,26 +19,21 @@
 
 <!-- hero-cta:start -->
 <p>
-  <a href="https://zhouxiaoka.github.io/autoclip_intro/"><img src="../../docs/images/download-button.svg" alt="Download AutoClip" width="248" height="55"></a>&nbsp;&nbsp;
+  <a href="https://autoclip.tv/en/"><img src="../../docs/images/download-button.svg" alt="Download AutoClip" width="248" height="55"></a>&nbsp;&nbsp;
   <a href="https://trendshift.io/repositories/25801"><img src="https://trendshift.io/api/badge/repositories/25801" alt="AutoClip — GitHub Trending" width="250" height="55"></a>
 </p>
 <!-- hero-cta:end -->
 
-**[Сайт](https://zhouxiaoka.github.io/autoclip_intro/)** · **[Документация](https://docs.autoclip.tv/ru/introduction)** · **[Скачать десктоп](https://github.com/zhouxiaoka/autoclip/releases/latest)** · [Кейсы](https://zhouxiaoka.github.io/autoclip_intro/cases/) · [Исследование](../research/2026-10-what-drives-views/article-en.md) · [Быстрый старт](#быстрый-старт) · [Документация](#документация) · [Ошибка](https://github.com/zhouxiaoka/autoclip/issues/new/choose)
+**[Сайт](https://autoclip.tv/en/)** · **[Документация](https://docs.autoclip.tv/ru/introduction)** · **[Скачать десктоп](https://github.com/zhouxiaoka/autoclip/releases/latest)** · [Кейсы](https://autoclip.tv/en/cases/) · [Исследование](../research/2026-10-what-drives-views/article-en.md) · [Быстрый старт](#быстрый-старт) · [Документация](#документация) · [Ошибка](https://github.com/zhouxiaoka/autoclip/issues/new/choose)
 
   <a href="../../README.md">English</a> · <a href="README-ZH.md">简体中文</a> · <a href="README-ZH-TW.md">繁體中文</a> · <a href="README-JA.md">日本語</a> · <a href="README-KO.md">한국어</a> · <a href="README-ES.md">Español</a> · <a href="README-PT.md">Português</a> · <strong>Русский</strong> · <a href="README-FR.md">Français</a> · <a href="README-ID.md">Bahasa Indonesia</a> · <a href="README-TR.md">Türkçe</a> · <a href="README-VI.md">Tiếng Việt</a> · <a href="README-DE.md">Deutsch</a> · <a href="README-IT.md">Italiano</a> · <a href="README-PL.md">Polski</a> · <a href="README-TH.md">ไทย</a> · <a href="README-NL.md">Nederlands</a> · <a href="README-UK.md">Українська</a> · <a href="README-HI.md">हिन्दी</a> · <a href="README-AR.md">العربية</a>
 
 <!-- top-sponsors:start -->
 <table width="100%">
   <tr>
-    <td align="center" width="50%">
-      <a href="https://go.apimart.ai/tw-autoclip"><img src="../../docs/sponsors/apimart.png" alt="APIMart" width="64"></a><br>
-      <a href="https://go.apimart.ai/tw-autoclip"><strong>APIMart</strong></a><br>
-      <sub>Low-cost AI image &amp; video API · GPT-Image-2 from $0.006/img</sub>
-    </td>
-    <td align="center" width="50%">
-      <a href="mailto:christine_zhouye@163.com?subject=AutoClip%20Sponsor%20%2F%20Provider%20Partnership"><strong>Sponsor / Partner with AutoClip</strong></a><br>
-      <sub>Put your AI API or creator tool in front of AutoClip users worldwide (cloud dynamic provider listing supported, zero client release needed).<br><a href="mailto:christine_zhouye@163.com">christine_zhouye@163.com</a></sub>
+    <td align="center">
+      <a href="mailto:christine_zhouye@163.com?subject=AutoClip%20Sponsor%20%2F%20Provider%20Partnership"><strong>🤝 Sponsor / Partner with AutoClip</strong></a><br>
+      <sub>Put your AI API or creator tool in front of AutoClip users worldwide (cloud dynamic provider listing supported, zero client release needed) · <a href="mailto:christine_zhouye@163.com?subject=AutoClip%20Sponsor%20%2F%20Provider%20Partnership">christine_zhouye@163.com</a></sub>
     </td>
   </tr>
 </table>
@@ -180,7 +175,7 @@
 
 </details>
 
-Видео, обложки и тексты публикаций доступны в **[библиотеке примеров →](https://zhouxiaoka.github.io/autoclip_intro/cases/?lang=ru)**. [Поделитесь своими клипами](https://github.com/zhouxiaoka/autoclip/discussions/new?category=show-and-tell). Права на исходные видео принадлежат их авторам; клипы показаны только для демонстрации.
+Видео, обложки и тексты публикаций доступны в **[библиотеке примеров →](https://autoclip.tv/en/cases/)**. [Поделитесь своими клипами](https://github.com/zhouxiaoka/autoclip/discussions/new?category=show-and-tell). Права на исходные видео принадлежат их авторам; клипы показаны только для демонстрации.
 
 ## Что умеет
 
@@ -305,7 +300,16 @@ docker compose up -d --build
       Благодарим <strong>APIMart</strong> за поддержку этого проекта! <strong>APIMart</strong> — недорогая API-платформа для генерации изображений и видео с помощью ИИ: GPT-Image-2 от <strong>$0.006/image</strong>, более <strong>160</strong> изображений за один доллар. Один асинхронный API охватывает и изображения, и видео: отправьте задачу, получите ID и заберите результат опросом или через callback. Пакетная обработка десятков тысяч изображений без таймаутов, смена модели без изменения кода. Оплата по факту использования, без ежемесячной платы — <a href="https://go.apimart.ai/tw-autoclip">зарегистрируйтесь здесь</a>, чтобы начать.
     </td>
   </tr>
-  </table>
+  <tr>
+    <td align="center" width="140">
+      <a href="https://www.shengsuanyun.com/?from=AutoClip"><img src="../sponsors/shengsuanyun.png" alt="SSY Cloud" width="88"></a><br>
+      <a href="https://www.shengsuanyun.com/?from=AutoClip"><strong>SSY Cloud</strong></a>
+    </td>
+    <td>
+      Спасибо <strong>SSY Cloud (胜算云)</strong> за спонсорскую поддержку AutoClip! <strong>SSY Cloud</strong> — единый OpenAI-совместимый шлюз AI-моделей: один API-ключ открывает доступ к ведущим языковым, визуальным, графическим и видеомоделям, а адрес уже преднастроен в AutoClip. Зарегистрируйтесь по этой <a href="https://www.shengsuanyun.com/?from=AutoClip">ссылке AutoClip</a>, чтобы получить <strong>¥5 бонусного баланса</strong>.
+    </td>
+  </tr>
+</table>
 
 ## Частые вопросы
 

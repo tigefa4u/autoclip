@@ -92,9 +92,19 @@ def _stream_params(source: Path) -> dict:
     video = next((s for s in streams if s.get('codec_type') == 'video'), {})
     audio = next((s for s in streams if s.get('codec_type') == 'audio'), {})
     timescale = str(video.get('time_base', '1/15360')).split('/')[-1]
+    raw_fps = str(video.get('r_frame_rate') or '').strip()
+    fps_parts = raw_fps.split('/')
+    valid_fps = (
+        raw_fps
+        if raw_fps and (
+            (len(fps_parts) == 2 and fps_parts[0].isdigit() and fps_parts[1].isdigit() and int(fps_parts[0]) > 0 and int(fps_parts[1]) > 0)
+            or (len(fps_parts) == 1 and raw_fps.isdigit() and int(raw_fps) > 0)
+        )
+        else '30'
+    )
     return {
         'timescale': timescale if timescale.isdigit() else '15360',
-        'fps': video.get('r_frame_rate') or '30',
+        'fps': valid_fps,
         'sample_rate': str(audio.get('sample_rate') or 48000),
         'channels': int(audio.get('channels') or 2),
     }
@@ -105,6 +115,20 @@ def _cache_dir() -> Path:
     path = get_data_directory() / 'cache' / 'outro'
     path.mkdir(parents=True, exist_ok=True)
     return path
+
+
+def replace_file_with_retry(src: Path, dst: Path) -> None:
+    """Retry atomic file replacement briefly when Windows AV/Explorer locks a freshly written mp4."""
+    import time
+    delays = (0.05, 0.1, 0.2, 0.4, 0.8)
+    for attempt in range(len(delays) + 1):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError as error:
+            if getattr(error, 'winerror', None) not in (5, 32, 33) or attempt == len(delays):
+                raise
+            time.sleep(delays[attempt])
 
 
 def _designed_outro(width: int, height: int, params: dict) -> Path | None:
@@ -127,7 +151,7 @@ def _designed_outro(width: int, height: int, params: dict) -> Path | None:
             '-c:a', 'aac', '-b:a', '160k', '-ar', params['sample_rate'], '-ac', str(params['channels']),
             '-movflags', '+faststart', '-y', str(partial),
         ], timeout=120)
-        os.replace(partial, target)
+        replace_file_with_retry(partial, target)
         return target
 
 
@@ -138,13 +162,13 @@ def append_outro(source: Path, destination: Path, *, width: int, height: int, en
     partial = destination.with_name(f'{destination.stem}.branding.part.mp4')
     partial.unlink(missing_ok=True)
     if not enabled:
-        os.replace(source, destination)
+        replace_file_with_retry(source, destination)
         return False
     try:
         seconds = _append(source, partial, width, height)
         if not (isinstance(seconds, float) and math.isfinite(seconds) and seconds > 0):
             raise OutroDurationUnavailable('invalid_duration')
-        os.replace(partial, destination)
+        replace_file_with_retry(partial, destination)
         if report is not None:
             report['outro_seconds'] = seconds
         return True
@@ -153,7 +177,7 @@ def append_outro(source: Path, destination: Path, *, width: int, height: int, en
         reason = error.reason if isinstance(error, OutroDurationUnavailable) else type(error).__name__
         logging.getLogger(__name__).warning('Outro skipped: %s', reason)
         partial.unlink(missing_ok=True)
-        os.replace(source, destination)
+        replace_file_with_retry(source, destination)
         return False
 
 

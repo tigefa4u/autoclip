@@ -24,7 +24,7 @@
 
 <!-- hero-cta:start -->
 <p>
-  <a href="https://zhouxiaoka.github.io/autoclip_intro/"><img src="../../docs/images/download-button.svg" alt="Download AutoClip" width="248" height="55"></a>&nbsp;&nbsp;
+  <a href="https://autoclip.tv/en/"><img src="../../docs/images/download-button.svg" alt="Download AutoClip" width="248" height="55"></a>&nbsp;&nbsp;
   <a href="https://trendshift.io/repositories/25801"><img src="https://trendshift.io/api/badge/repositories/25801" alt="AutoClip — GitHub Trending" width="250" height="55"></a>
 </p>
 <!-- hero-cta:end -->
@@ -32,15 +32,15 @@
 <br>
 
 <p>
-  <a href="https://zhouxiaoka.github.io/autoclip_intro/"><strong>Strona główna</strong></a>
+  <a href="https://autoclip.tv/en/"><strong>Strona główna</strong></a>
   &nbsp;&middot;&nbsp;
   <a href="https://docs.autoclip.tv"><strong>Dokumentacja</strong></a>
   &nbsp;&middot;&nbsp;
   <a href="https://github.com/zhouxiaoka/autoclip/releases/latest"><strong>Pobierz</strong></a>
   &nbsp;&middot;&nbsp;
-  <a href="https://zhouxiaoka.github.io/autoclip_intro/features/game-streams/"><strong>Powtórki na żywo (v1.6)</strong></a>
+  <a href="https://autoclip.tv/en/features/game-streams/"><strong>Powtórki na żywo (v1.6)</strong></a>
   &nbsp;&middot;&nbsp;
-  <a href="https://zhouxiaoka.github.io/autoclip_intro/cases/?lang=en"><strong>Przykłady</strong></a>
+  <a href="https://autoclip.tv/en/cases/"><strong>Przykłady</strong></a>
   &nbsp;&middot;&nbsp;
   <a href="#quick-start"><strong>Szybki start</strong></a>
   &nbsp;&middot;&nbsp;
@@ -62,14 +62,9 @@
 <!-- top-sponsors:start -->
 <table width="100%">
   <tr>
-    <td align="center" width="50%">
-      <a href="https://go.apimart.ai/tw-autoclip"><img src="../../docs/sponsors/apimart.png" alt="APIMart" width="64"></a><br>
-      <a href="https://go.apimart.ai/tw-autoclip"><strong>APIMart</strong></a><br>
-      <sub>Low-cost AI image &amp; video API · GPT-Image-2 from $0.006/img</sub>
-    </td>
-    <td align="center" width="50%">
-      <a href="mailto:christine_zhouye@163.com?subject=AutoClip%20Sponsor%20%2F%20Provider%20Partnership"><strong>Sponsor / Partner with AutoClip</strong></a><br>
-      <sub>Put your AI API or creator tool in front of AutoClip users worldwide (cloud dynamic provider listing supported, zero client release needed).<br><a href="mailto:christine_zhouye@163.com">christine_zhouye@163.com</a></sub>
+    <td align="center">
+      <a href="mailto:christine_zhouye@163.com?subject=AutoClip%20Sponsor%20%2F%20Provider%20Partnership"><strong>🤝 Sponsor / Partner with AutoClip</strong></a><br>
+      <sub>Put your AI API or creator tool in front of AutoClip users worldwide (cloud dynamic provider listing supported, zero client release needed) · <a href="mailto:christine_zhouye@163.com?subject=AutoClip%20Sponsor%20%2F%20Provider%20Partnership">christine_zhouye@163.com</a></sub>
     </td>
   </tr>
 </table>
@@ -265,7 +260,7 @@ Podcast · TikTok · EN<br>
 
 </details>
 
-Przeglądaj ponad 16 klipów, okładek i gotowych opisów postów w **[Galerii przykładów →](https://zhouxiaoka.github.io/autoclip_intro/cases/?lang=en)** lub [udostępnij własne klipy](https://github.com/zhouxiaoka/autoclip/discussions/new?category=show-and-tell). Prawa autorskie do materiałów źródłowych należą do ich oryginalnych twórców.
+Przeglądaj ponad 16 klipów, okładek i gotowych opisów postów w **[Galerii przykładów →](https://autoclip.tv/en/cases/)** lub [udostępnij własne klipy](https://github.com/zhouxiaoka/autoclip/discussions/new?category=show-and-tell). Prawa autorskie do materiałów źródłowych należą do ich oryginalnych twórców.
 
 ---
 
@@ -356,6 +351,15 @@ Pomiary wykonane na komputerze Mac z Apple Silicon (koszt LLM oszacowany dla `qw
     </td>
     <td>
       Podziękowania dla <strong>APIMart</strong> za sponsorowanie AutoClip! <strong>APIMart</strong> to niskokosztowa platforma API do generowania obrazów i wideo AI — GPT-Image-2 już od <strong>$0.006/obraz</strong> (<strong>160+</strong> obrazów za dolara). Jedno asynchroniczne API obsługuje zarówno obrazy, jak i wideo: wyślij zadanie, odbierz ID i pobierz wyniki przez polling lub callback. Przetwarzaj dziesiątki tysięcy obrazów wsadowo bez przekroczeń czasu i przełączaj modele bez zmian w kodzie. Płatność za zużycie bez miesięcznego abonamentu — <a href="https://go.apimart.ai/tw-autoclip">zarejestruj się tutaj</a>.
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="140">
+      <a href="https://www.shengsuanyun.com/?from=AutoClip"><img src="../sponsors/shengsuanyun.png" alt="SSY Cloud" width="88"></a><br>
+      <a href="https://www.shengsuanyun.com/?from=AutoClip"><strong>SSY Cloud</strong></a>
+    </td>
+    <td>
+      Dziękujemy <strong>SSY Cloud (胜算云)</strong> za sponsorowanie AutoClip! <strong>SSY Cloud</strong> to kompleksowa brama modeli AI zgodna z OpenAI — jeden klucz API daje dostęp do czołowych modeli językowych, wizyjnych, graficznych i wideo, z gotowym presetem w AutoClip. Zarejestruj się przez ten <a href="https://www.shengsuanyun.com/?from=AutoClip">link AutoClip</a>, aby otrzymać <strong>¥5 darmowych środków</strong>.
     </td>
   </tr>
 </table>

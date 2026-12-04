@@ -21,7 +21,7 @@ function nodes(value){return !value||typeof value!=='object'?[]:Array.isArray(va
 test('quick import submits platform targets, branding and auto-starts to results',async()=>{
  const calls=[],navigations=[];let index=0
  const ready={analysis_mode:'auto',ready:true,checks:{analysis:{ok:true,code:'configured',repair:'none'},transcription:{ok:true,code:'whisper_installed',repair:'none'},visual:{ok:true,code:'optional',repair:'none'},ffmpeg:{ok:true,code:'available',repair:'none'}}}
- const states=[['link',()=>{}],['https://youtube.com/watch?v=video',()=>{}],[null,()=>{}],[undefined,()=>{}],[null,()=>{}],[{goal:'auto',language:'source',aspect:null,duration:null,instruction:''},()=>{}],['',()=>{}],[false,()=>{}],[['douyin'],()=>{}],[false,()=>{}],[false,()=>{}],['',()=>{}],[ready,()=>{}],[true,()=>{}],[false,()=>{}],[null,()=>{}],[null,()=>{}],[false,()=>{}],[false,()=>{}],[{open:false,durationSec:null,trigger:'button'},()=>{}],[{open:false,trigger:'button'},()=>{}]]
+ const states=[['link',()=>{}],['https://youtube.com/watch?v=video',()=>{}],[null,()=>{}],[undefined,()=>{}],[null,()=>{}],[{goal:'auto',language:'source',aspect:null,duration:null,instruction:''},()=>{}],['',()=>{}],[false,()=>{}],[['douyin'],()=>{}],['clip',()=>{}],['kinetic_frameless',()=>{}],[false,()=>{}],[false,()=>{}],['',()=>{}],[ready,()=>{}],[true,()=>{}],[false,()=>{}],[null,()=>{}],[null,()=>{}],[false,()=>{}],[false,()=>{}],[{open:false,durationSec:null,trigger:'button'},()=>{}],[{open:false,trigger:'button'},()=>{}]]
  const component=load({
   'react-i18next':{useTranslation:()=>{}},'../../i18n':{t:x=>x},
   react:{useState:()=>states[index++] || [false,()=>{}],useEffect:()=>{},useRef:current=>({current})},antd:{Select:'select'},'react-router-dom':{useNavigate:()=>path=>navigations.push(path)},
@@ -386,7 +386,9 @@ async function mountImport(window, React, h, calls, options = {}) {
   const started = []
   const mocks = {
     'react-i18next': { useTranslation() {} },
-    '../../i18n': { t: value => value, getLocale: () => 'zh-CN' },
+    '../../i18n': { default: { language: 'zh' }, t: value => value, getLocale: () => 'zh-CN' },
+    '../../publish/PlatformConnectors': { PlatformConnectorsDialog: () => null },
+    '../../publish/connectorsApi': { connectorsApi: { getOverview: async () => { throw new Error('offline') } }, onConnectorsChanged: () => () => {} },
     antd: { Select: () => null },
     'react-router-dom': { useNavigate: () => options.navigate || (() => {}) },
     '../../ui': {
@@ -455,6 +457,8 @@ async function mountImport(window, React, h, calls, options = {}) {
   document.body.appendChild(host)
   const root = createRoot(host)
   await React.act(async () => { root.render(h(CreativeImport, { onImported: async () => {} })) })
+  const moreBtn = host.querySelector('.studio-platform-more-btn')
+  if (moreBtn) await React.act(async () => { moreBtn.click() })
   const remount = async () => {
     await React.act(async () => { root.render(null) })
     await React.act(async () => { root.render(h(CreativeImport, { onImported: async () => {} })) })

@@ -157,6 +157,7 @@ export interface PlatformStrategySummary {
   id: string; label: string; aspect: 'portrait' | 'landscape' | 'original'; duration_policy: 'short' | 'long' | 'adaptive'
   min_recommended_duration_sec: number | null; max_duration_sec: number | null
   transport: 'download_only' | 'upload_post' | 'bilibili_direct'; transport_platform: string | null
+  creator_upload_url?: string | null
 }
 
 export interface Workspace {
@@ -216,6 +217,8 @@ export interface ImportOptions {
   duration: number | null; instruction: string
   portrait_style?: 'auto' | 'interview' | 'podcast'
   html_template?: string
+  workflow_mode?: 'clip' | 'auto_edit'
+  motion_skin?: 'kinetic_frameless' | 'warm_paper_collage' | 'swiss_editorial'
   source_window?: SourceWindow | null
 }
 

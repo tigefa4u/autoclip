@@ -19,26 +19,21 @@ Aplikasi ini gratis; model cloud dikenai biaya sesuai pemakaian. Buka editor kap
 
 <!-- hero-cta:start -->
 <p>
-  <a href="https://zhouxiaoka.github.io/autoclip_intro/"><img src="../../docs/images/download-button.svg" alt="Download AutoClip" width="248" height="55"></a>&nbsp;&nbsp;
+  <a href="https://autoclip.tv/en/"><img src="../../docs/images/download-button.svg" alt="Download AutoClip" width="248" height="55"></a>&nbsp;&nbsp;
   <a href="https://trendshift.io/repositories/25801"><img src="https://trendshift.io/api/badge/repositories/25801" alt="AutoClip — GitHub Trending" width="250" height="55"></a>
 </p>
 <!-- hero-cta:end -->
 
-**[Situs Web](https://zhouxiaoka.github.io/autoclip_intro/)** · **[Dokumentasi](https://docs.autoclip.tv)** · **[Unduh versi desktop](https://github.com/zhouxiaoka/autoclip/releases/latest)** · [Pustaka kasus](https://zhouxiaoka.github.io/autoclip_intro/cases/) · [Riset](../research/2026-10-what-drives-views/article-en.md) · [Mulai cepat](#quick-start) · [Dokumentasi](#documentation) · [Laporkan masalah](https://github.com/zhouxiaoka/autoclip/issues/new/choose)
+**[Situs Web](https://autoclip.tv/en/)** · **[Dokumentasi](https://docs.autoclip.tv)** · **[Unduh versi desktop](https://github.com/zhouxiaoka/autoclip/releases/latest)** · [Pustaka kasus](https://autoclip.tv/en/cases/) · [Riset](../research/2026-10-what-drives-views/article-en.md) · [Mulai cepat](#quick-start) · [Dokumentasi](#documentation) · [Laporkan masalah](https://github.com/zhouxiaoka/autoclip/issues/new/choose)
 
   <a href="../../README.md">English</a> · <a href="README-ZH.md">简体中文</a> · <a href="README-ZH-TW.md">繁體中文</a> · <a href="README-JA.md">日本語</a> · <a href="README-KO.md">한국어</a> · <a href="README-ES.md">Español</a> · <a href="README-PT.md">Português</a> · <a href="README-RU.md">Русский</a> · <a href="README-FR.md">Français</a> · <strong>Bahasa Indonesia</strong> · <a href="README-TR.md">Türkçe</a> · <a href="README-VI.md">Tiếng Việt</a> · <a href="README-DE.md">Deutsch</a> · <a href="README-IT.md">Italiano</a> · <a href="README-PL.md">Polski</a> · <a href="README-TH.md">ไทย</a> · <a href="README-NL.md">Nederlands</a> · <a href="README-UK.md">Українська</a> · <a href="README-HI.md">हिन्दी</a> · <a href="README-AR.md">العربية</a>
 
 <!-- top-sponsors:start -->
 <table width="100%">
   <tr>
-    <td align="center" width="50%">
-      <a href="https://go.apimart.ai/tw-autoclip"><img src="../../docs/sponsors/apimart.png" alt="APIMart" width="64"></a><br>
-      <a href="https://go.apimart.ai/tw-autoclip"><strong>APIMart</strong></a><br>
-      <sub>Low-cost AI image &amp; video API · GPT-Image-2 from $0.006/img</sub>
-    </td>
-    <td align="center" width="50%">
-      <a href="mailto:christine_zhouye@163.com?subject=AutoClip%20Sponsor%20%2F%20Provider%20Partnership"><strong>Sponsor / Partner with AutoClip</strong></a><br>
-      <sub>Put your AI API or creator tool in front of AutoClip users worldwide (cloud dynamic provider listing supported, zero client release needed).<br><a href="mailto:christine_zhouye@163.com">christine_zhouye@163.com</a></sub>
+    <td align="center">
+      <a href="mailto:christine_zhouye@163.com?subject=AutoClip%20Sponsor%20%2F%20Provider%20Partnership"><strong>🤝 Sponsor / Partner with AutoClip</strong></a><br>
+      <sub>Put your AI API or creator tool in front of AutoClip users worldwide (cloud dynamic provider listing supported, zero client release needed) · <a href="mailto:christine_zhouye@163.com?subject=AutoClip%20Sponsor%20%2F%20Provider%20Partnership">christine_zhouye@163.com</a></sub>
     </td>
   </tr>
 </table>
@@ -180,7 +175,7 @@ Podcast layar penuh · TikTok · Inggris<br>
 
 </details>
 
-Temukan video, sampul, dan teks postingan di **[pustaka kasus →](https://zhouxiaoka.github.io/autoclip_intro/cases/?lang=en)**, dan [bagikan klip Anda](https://github.com/zhouxiaoka/autoclip/discussions/new?category=show-and-tell). Video sumber adalah milik kreator aslinya; klip-klip ini ditampilkan hanya sebagai demonstrasi.
+Temukan video, sampul, dan teks postingan di **[pustaka kasus →](https://autoclip.tv/en/cases/)**, dan [bagikan klip Anda](https://github.com/zhouxiaoka/autoclip/discussions/new?category=show-and-tell). Video sumber adalah milik kreator aslinya; klip-klip ini ditampilkan hanya sebagai demonstrasi.
 
 ## Apa fungsinya
 
@@ -307,7 +302,16 @@ Di dalam Docker, `localhost` mengacu pada kontainer itu sendiri. Arahkan ke alam
       Terima kasih kepada <strong>APIMart</strong> yang telah mensponsori proyek ini! <strong>APIMart</strong> adalah platform API berbiaya rendah untuk pembuatan gambar &amp; video AI — GPT-Image-2 mulai dari <strong>$0.006/gambar</strong>, <strong>160+</strong> gambar per dolar. Satu API asinkron mencakup gambar dan video sekaligus: kirim tugas, dapatkan ID, ambil hasil melalui polling atau callback. Proses puluhan ribu gambar secara batch tanpa timeout, ganti model tanpa mengubah kode. Bayar sesuai pemakaian tanpa biaya bulanan — <a href="https://go.apimart.ai/tw-autoclip">daftar di sini</a> untuk memulai.
     </td>
   </tr>
-  </table>
+  <tr>
+    <td align="center" width="140">
+      <a href="https://www.shengsuanyun.com/?from=AutoClip"><img src="../sponsors/shengsuanyun.png" alt="SSY Cloud" width="88"></a><br>
+      <a href="https://www.shengsuanyun.com/?from=AutoClip"><strong>SSY Cloud</strong></a>
+    </td>
+    <td>
+      Terima kasih kepada <strong>SSY Cloud (胜算云)</strong> yang telah mensponsori AutoClip! <strong>SSY Cloud</strong> adalah gateway router model AI serba guna yang kompatibel dengan OpenAI — satu API key untuk model bahasa, visi, gambar, dan video terkemuka, dengan endpoint yang sudah terpasang di AutoClip. Daftar melalui <a href="https://www.shengsuanyun.com/?from=AutoClip">tautan AutoClip ini</a> untuk mendapatkan <strong>bonus saldo ¥5</strong>.
+    </td>
+  </tr>
+</table>
 
 ## Tautan rekomendasi
 

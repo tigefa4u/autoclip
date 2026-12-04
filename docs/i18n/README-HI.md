@@ -24,7 +24,7 @@
 
 <!-- hero-cta:start -->
 <p>
-  <a href="https://zhouxiaoka.github.io/autoclip_intro/"><img src="../../docs/images/download-button.svg" alt="Download AutoClip" width="248" height="55"></a>&nbsp;&nbsp;
+  <a href="https://autoclip.tv/en/"><img src="../../docs/images/download-button.svg" alt="Download AutoClip" width="248" height="55"></a>&nbsp;&nbsp;
   <a href="https://trendshift.io/repositories/25801"><img src="https://trendshift.io/api/badge/repositories/25801" alt="AutoClip — GitHub Trending" width="250" height="55"></a>
 </p>
 <!-- hero-cta:end -->
@@ -32,15 +32,15 @@
 <br>
 
 <p>
-  <a href="https://zhouxiaoka.github.io/autoclip_intro/"><strong>वेबसाइट</strong></a>
+  <a href="https://autoclip.tv/en/"><strong>वेबसाइट</strong></a>
   &nbsp;&middot;&nbsp;
   <a href="https://docs.autoclip.tv"><strong>दस्तावेज़</strong></a>
   &nbsp;&middot;&nbsp;
   <a href="https://github.com/zhouxiaoka/autoclip/releases/latest"><strong>डाउनलोड</strong></a>
   &nbsp;&middot;&nbsp;
-  <a href="https://zhouxiaoka.github.io/autoclip_intro/features/game-streams/"><strong>लाइव रीप्ले (v1.6)</strong></a>
+  <a href="https://autoclip.tv/en/features/game-streams/"><strong>लाइव रीप्ले (v1.6)</strong></a>
   &nbsp;&middot;&nbsp;
-  <a href="https://zhouxiaoka.github.io/autoclip_intro/cases/?lang=en"><strong>शोकेस</strong></a>
+  <a href="https://autoclip.tv/en/cases/"><strong>शोकेस</strong></a>
   &nbsp;&middot;&nbsp;
   <a href="#quick-start"><strong>त्वरित शुरुआत</strong></a>
   &nbsp;&middot;&nbsp;
@@ -62,14 +62,9 @@
 <!-- top-sponsors:start -->
 <table width="100%">
   <tr>
-    <td align="center" width="50%">
-      <a href="https://go.apimart.ai/tw-autoclip"><img src="../../docs/sponsors/apimart.png" alt="APIMart" width="64"></a><br>
-      <a href="https://go.apimart.ai/tw-autoclip"><strong>APIMart</strong></a><br>
-      <sub>Low-cost AI image &amp; video API · GPT-Image-2 from $0.006/img</sub>
-    </td>
-    <td align="center" width="50%">
-      <a href="mailto:christine_zhouye@163.com?subject=AutoClip%20Sponsor%20%2F%20Provider%20Partnership"><strong>Sponsor / Partner with AutoClip</strong></a><br>
-      <sub>Put your AI API or creator tool in front of AutoClip users worldwide (cloud dynamic provider listing supported, zero client release needed).<br><a href="mailto:christine_zhouye@163.com">christine_zhouye@163.com</a></sub>
+    <td align="center">
+      <a href="mailto:christine_zhouye@163.com?subject=AutoClip%20Sponsor%20%2F%20Provider%20Partnership"><strong>🤝 Sponsor / Partner with AutoClip</strong></a><br>
+      <sub>Put your AI API or creator tool in front of AutoClip users worldwide (cloud dynamic provider listing supported, zero client release needed) · <a href="mailto:christine_zhouye@163.com?subject=AutoClip%20Sponsor%20%2F%20Provider%20Partnership">christine_zhouye@163.com</a></sub>
     </td>
   </tr>
 </table>
@@ -265,7 +260,7 @@ AutoClip द्वारा रेंडर किए गए पूरे क्
 
 </details>
 
-**[शोकेस →](https://zhouxiaoka.github.io/autoclip_intro/cases/?lang=en)** में 16+ क्लिप्स, कवर और पोस्ट कॉपी देखें, या [अपने खुद के क्लिप्स साझा करें](https://github.com/zhouxiaoka/autoclip/discussions/new?category=show-and-tell)। स्रोत कॉपीराइट उनके मूल क्रिएटर्स के पास रहते हैं।
+**[शोकेस →](https://autoclip.tv/en/cases/)** में 16+ क्लिप्स, कवर और पोस्ट कॉपी देखें, या [अपने खुद के क्लिप्स साझा करें](https://github.com/zhouxiaoka/autoclip/discussions/new?category=show-and-tell)। स्रोत कॉपीराइट उनके मूल क्रिएटर्स के पास रहते हैं।
 
 ---
 
@@ -356,6 +351,15 @@ Apple Silicon Mac पर मापा गया (LLM लागत `qwen-plus` �
     </td>
     <td>
       AutoClip को प्रायोजित करने के लिए <strong>APIMart</strong> का धन्यवाद! <strong>APIMart</strong> AI इमेज और वीडियो जेनरेशन के लिए एक किफ़ायती API प्लेटफ़ॉर्म है — GPT-Image-2 केवल <strong>$0.006/इमेज</strong> से शुरू (प्रति डॉलर <strong>160+</strong> इमेज)। एक एसिंक्रोनस API इमेज और वीडियो दोनों को कवर करता है: टास्क सबमिट करें, ID प्राप्त करें, पोलिंग या कॉलबैक के माध्यम से परिणाम प्राप्त करें। बिना टाइमआउट के दसियों हज़ार इमेज बैच करें और कोड बदले बिना मॉडल स्विच करें। बिना किसी मासिक शुल्क के उपयोग के अनुसार भुगतान करें — <a href="https://go.apimart.ai/tw-autoclip">यहां साइन अप करें</a>।
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="140">
+      <a href="https://www.shengsuanyun.com/?from=AutoClip"><img src="../sponsors/shengsuanyun.png" alt="SSY Cloud" width="88"></a><br>
+      <a href="https://www.shengsuanyun.com/?from=AutoClip"><strong>SSY Cloud</strong></a>
+    </td>
+    <td>
+      AutoClip को स्पॉन्सर करने के लिए <strong>SSY Cloud (胜算云)</strong> का धन्यवाद! <strong>SSY Cloud</strong> एक ऑल-इन-वन OpenAI-संगत AI मॉडल राउटर गेटवे है — एक API कुंजी से प्रमुख भाषा, विज़न, इमेज और वीडियो मॉडल उपयोग करें, जिसका एंडपॉइंट AutoClip में पहले से कॉन्फ़िगर है। <strong>¥5 मुफ़्त क्रेडिट</strong> पाने के लिए इस <a href="https://www.shengsuanyun.com/?from=AutoClip">AutoClip रेफ़रल लिंक</a> से साइन अप करें।
     </td>
   </tr>
 </table>

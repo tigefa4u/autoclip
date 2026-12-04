@@ -71,8 +71,10 @@ def export(project_id, draft, *, brand_outro=False, _variant_identity=None, html
     if template_registry.is_html_template(html_template) and template_registry.is_html_template(style['template']):
         job['html_template'] = html_template
         job['html_safe_area'] = safe_area
-    elif html_fallback == 'rank':
-        job['html_fallback'] = 'rank'
+    elif html_fallback in ('rank', 'aspect_mismatch'):
+        job['html_fallback'] = html_fallback
+        if html_fallback == 'aspect_mismatch':
+            job['template'] = 'classic'
         if template_registry.is_html_template(requested_template):
             job['requested_template'] = requested_template
     if _variant_identity is not None:
@@ -146,6 +148,78 @@ def _freeze_phase_identity(project_id):
 
 
 _BUDGETED_STAGES = frozenset(('production', 'render'))
+_cancelled_projects: set[str] = set()
+
+
+def _is_cancelled_record(record) -> bool:
+    if not isinstance(record, dict):
+        return False
+    status = record.get('status')
+    if status == 'cancelled':
+        return True
+    if status == 'failed':
+        return bool(record.get('cancelled')) or record.get('error_code') == 'cancelled'
+    return False
+
+
+def _is_cancelled_render_job(project_id: str, job_id: str) -> bool:
+    """Return True if a queued render job was already cancelled before worker admission (#838)."""
+    try:
+        data = store.read(project_id)
+    except Exception:  # noqa: BLE001 - missing/unreadable project handled inside worker
+        return False
+    for job in (data.get('jobs') or []):
+        if isinstance(job, dict) and job.get('job_id') == job_id:
+            return job.get('status') == 'cancelled'
+    return False
+
+
+def _is_stale_or_cancelled_production_task(project_id: str, identity, fn_name: str, args: tuple) -> bool:
+    """Return True if a queued production/screening task was cancelled or superseded before worker admission (#838)."""
+    try:
+        data = store.read(project_id)
+    except Exception:  # noqa: BLE001 - missing/unreadable project handled inside worker
+        return False
+    if not isinstance(data, dict):
+        return False
+    if isinstance(identity, (tuple, list)) and len(identity) >= 3 and identity[0] == 'preparation':
+        variant_id, prep_run_id = identity[1], identity[2]
+        variant = next(
+            (item for item in (data.get('output_variants') or []) if isinstance(item, dict) and item.get('id') == variant_id),
+            None,
+        )
+        if variant is None or variant.get('status') != 'preparing':
+            return True
+        if prep_run_id and variant.get('preparation_run_id') != prep_run_id:
+            return True
+        return False
+    if isinstance(identity, (tuple, list)) and len(identity) >= 3 and identity[0] == 'analysis' and identity[2] in ('production', 'screening'):
+        run_id = identity[1]
+        analysis = data.get('analysis') if isinstance(data.get('analysis'), dict) else {}
+        generation = data.get('generation') if isinstance(data.get('generation'), dict) else {}
+        if run_id and analysis.get('run_id') not in (None, run_id):
+            return True
+        if _is_cancelled_record(analysis) or _is_cancelled_record(generation):
+            return True
+        if analysis and analysis.get('status') not in ('running', 'queued'):
+            return True
+        if fn_name == '_auto_generate' and generation and generation.get('status') not in ('production', 'screening', 'running', 'queued'):
+            return True
+        return False
+    if fn_name == '_produce_on_demand' and args and isinstance(args[0], str):
+        variant_id = args[0]
+        variant = next(
+            (item for item in (data.get('output_variants') or []) if isinstance(item, dict) and item.get('id') == variant_id),
+            None,
+        )
+        if variant is not None and variant.get('status') == 'cancelled':
+            return True
+    if fn_name in ('_auto_generate', '_produce_selected', '_inspect'):
+        analysis = data.get('analysis') if isinstance(data.get('analysis'), dict) else {}
+        generation = data.get('generation') if isinstance(data.get('generation'), dict) else {}
+        if _is_cancelled_record(analysis) or _is_cancelled_record(generation):
+            return True
+    return False
 
 
 def _tracked(stage):
@@ -162,7 +236,19 @@ def _tracked(stage):
         @wraps(fn)
         def run(project_id, *args, **kwargs):
             identity = kwargs.pop('_io_receipt', None)
-            from backend.core.project_cancellation import ProjectDeleted, bind
+            from backend.core.project_cancellation import ProjectDeleted, bind, is_stopped
+            if project_id in _cancelled_projects or is_stopped(project_id):
+                if stage == 'render':
+                    admitted_job_id = (
+                        identity[1]
+                        if isinstance(identity, (tuple, list)) and len(identity) >= 2 and identity[0] == 'render'
+                        else (args[1] if len(args) >= 2 and isinstance(args[1], str) else kwargs.get('job_id'))
+                    )
+                    if admitted_job_id and _is_cancelled_render_job(project_id, admitted_job_id):
+                        return None
+                elif stage in ('production', 'screening'):
+                    if _is_stale_or_cancelled_production_task(project_id, identity, fn.__name__, args):
+                        return None
             from backend.core import llm_telemetry
             from backend.core.job_budget import bound_clip_job
             budget = bound_clip_job() if stage in _BUDGETED_STAGES else nullcontext()
@@ -200,6 +286,57 @@ def _tracked(stage):
     return wrap
 
 
+def _is_transient_render_error(error: BaseException) -> bool:
+    """Transient file-lock / I/O / subprocess timeout errors eligible for one bounded render retry."""
+    from backend.core import project_cancellation
+    from backend.core.failure_codes import UserFacingError
+    from backend.core.job_budget import JobDurationExceeded, budget_expired
+    if isinstance(
+        error,
+        (
+            project_cancellation.JobStopped,
+            project_cancellation.ProjectDeleted,
+            project_cancellation.ServiceRestarted,
+            JobDurationExceeded,
+            UserFacingError,
+            FileNotFoundError,
+        ),
+    ):
+        return False
+    if budget_expired():
+        return False
+    if isinstance(error, (PermissionError, TimeoutError)):
+        return True
+    if getattr(error, 'winerror', None) in {5, 32, 33}:
+        return True
+    return studio_error_code(error) in {'file_locked', 'timeout'}
+
+
+def _sanitize_render_error_detail(error: BaseException) -> str:
+    """Return a path-free, bounded diagnostic summary for local render logs (#824)."""
+    import re
+    import subprocess
+
+    raw = ''
+    if isinstance(error, subprocess.CalledProcessError):
+        stderr = error.stderr
+        if isinstance(stderr, bytes):
+            raw = stderr.decode('utf-8', errors='replace')
+        elif isinstance(stderr, str):
+            raw = stderr
+    if not raw:
+        raw = str(error)
+    if not raw:
+        return ''
+    # Strip Windows drive paths, UNC paths, POSIX multi-segment paths, and common API tokens.
+    cleaned = re.sub(r'[A-Za-z]:\\[^\s:\'"<>|]+', '<path>', raw)
+    cleaned = re.sub(r'\\\\[^\s:\'"<>|]+', '<path>', cleaned)
+    cleaned = re.sub(r'(?:/[^\s:\'"<>|/]+){2,}', '<path>', cleaned)
+    cleaned = re.sub(r'(?i)\b(?:bearer\s+\S+|sk-[A-Za-z0-9_-]{8,})\b', '<redacted>', cleaned)
+    cleaned = ' '.join(cleaned.split())
+    return cleaned[-280:] if len(cleaned) > 280 else cleaned
+
+
 @_tracked('render')
 def _render(project_id, draft, job_id, *, brand_outro=False, html_template=None, html_fallback=None, safe_area='xiaohongshu', requested_template=None):
     from backend.core import project_cancellation
@@ -214,14 +351,24 @@ def _render(project_id, draft, job_id, *, brand_outro=False, html_template=None,
             job = next(j for j in data['jobs'] if j['job_id'] == job_id)
             incoming = values.get('status')
             current = job.get('status')
-            # A cancel must not be overwritten by the render finishing, and a finished
-            # video must not be marked cancelled afterwards.
+            # A cancel must not be overwritten by the render starting or finishing, and a
+            # finished video must not be marked cancelled afterwards.
+            if current == 'cancelled' and incoming == 'running':
+                raise project_cancellation.JobStopped(project_id)
             if current == 'cancelled' and incoming == 'completed':
                 return
             if current == 'completed' and incoming == 'cancelled':
                 return
             job.update(values)
         store.change(project_id, mutate)
+
+    def report_progress(p):
+        try:
+            update(percent=p)
+        except (project_cancellation.JobStopped, project_cancellation.ProjectDeleted, FileNotFoundError):
+            raise
+        except (OSError, TimeoutError, store.LockTimeout) as err:
+            logger.warning('Studio render progress write skipped (%s)', type(err).__name__)
 
     def _schedule_qa():
         """Enqueue shadow checks only after the export is already completed."""
@@ -254,10 +401,22 @@ def _render(project_id, draft, job_id, *, brand_outro=False, html_template=None,
                 render_kwargs.update(html_fallback=html_fallback, features=features)
                 if template_registry.is_html_template(requested_template):
                     render_kwargs['requested_template'] = requested_template
-            result = render_draft(
-                project_id, source(project_id), draft, job_id, lambda p: update(percent=p),
-                **render_kwargs,
-            )
+            try:
+                result = render_draft(
+                    project_id, source(project_id), draft, job_id, report_progress,
+                    **render_kwargs,
+                )
+            except Exception as first_error:
+                if not _is_transient_render_error(first_error):
+                    raise
+                logger.warning('Studio render transient failure (%s); retrying once', type(first_error).__name__)
+                import time
+                time.sleep(0.5)
+                project_cancellation.checkpoint(project_id)
+                result = render_draft(
+                    project_id, source(project_id), draft, job_id, report_progress,
+                    **render_kwargs,
+                )
         elapsed = round((monotonic() - started) * 1000)
         if isinstance(result, dict) and result.get('template_render'):
             from backend.services.studio.template_telemetry import host_facts, render_event
@@ -286,7 +445,11 @@ def _render(project_id, draft, job_id, *, brand_outro=False, html_template=None,
                 pass
         return
     except Exception as error:
-        logger.warning('Studio render failed: %s', type(error).__name__)
+        detail = _sanitize_render_error_detail(error)
+        if detail:
+            logger.warning('Studio render failed (%s): %s', type(error).__name__, detail)
+        else:
+            logger.warning('Studio render failed: %s', type(error).__name__)
         capture_studio_exception(error, 'render')
         store.mark_worker_error_reported()
         if render_saved:
@@ -318,6 +481,71 @@ def mark_project(project_id, status, **config):
                 from datetime import datetime, timezone
                 p.completed_at = datetime.now(timezone.utc)
             db.commit()
+
+
+def _mark_stopped_project_if_processing(project_id: str) -> None:
+    """Move a still-processing project to failed after manual stop without clobbering completed projects."""
+    from backend.core.database import SessionLocal
+    from backend.models.project import Project, ProjectStatus
+    with SessionLocal() as db:
+        p = db.query(Project).filter(Project.id == project_id).first()
+        if p and p.status in (ProjectStatus.PROCESSING, ProjectStatus.PENDING):
+            p.status = ProjectStatus.FAILED
+            db.commit()
+
+
+def cancel_project(project_id: str) -> dict:
+    """Stop active analysis/generation/render work for a project without deleting finished exports (#838)."""
+    from backend.core import project_cancellation
+
+    _cancelled_projects.add(project_id)
+    project_cancellation.stop(project_id)
+    stopped = False
+    with project_cancellation.record_stop():
+        def mutate(data):
+            nonlocal stopped
+            analysis = data.get('analysis')
+            if isinstance(analysis, dict) and analysis.get('status') in ('running', 'queued'):
+                analysis['status'] = 'failed'
+                analysis['error'] = '已手动停止处理，可随时重试。'
+                analysis['error_code'] = 'cancelled'
+                analysis['cancelled'] = True
+                stopped = True
+            generation = data.get('generation')
+            if isinstance(generation, dict) and generation.get('status') in ('screening', 'production', 'rendering', 'running', 'queued'):
+                generation['status'] = 'failed'
+                generation['error'] = '已手动停止处理，可随时重试。'
+                generation['error_code'] = 'cancelled'
+                generation['cancelled'] = True
+                stopped = True
+            completed_job_ids = {
+                job.get('job_id')
+                for job in (data.get('jobs') or [])
+                if isinstance(job, dict) and job.get('status') == 'completed' and job.get('job_id')
+            }
+            for job in data.get('jobs') or []:
+                if isinstance(job, dict) and job.get('status') in ('queued', 'running', 'preparing'):
+                    job['status'] = 'cancelled'
+                    job['error_code'] = 'cancelled'
+                    stopped = True
+            for variant in data.get('output_variants') or []:
+                if isinstance(variant, dict) and variant.get('status') in ('queued', 'running', 'preparing'):
+                    if variant.get('render_job_id') in completed_job_ids:
+                        variant['status'] = 'completed'
+                        continue
+                    if variant.get('status') == 'preparing':
+                        variant['needs_prepare'] = True
+                    variant['status'] = 'cancelled'
+                    stopped = True
+        try:
+            store.change(project_id, mutate)
+        except FileNotFoundError:
+            pass
+    try:
+        _mark_stopped_project_if_processing(project_id)
+    except Exception:  # noqa: BLE001 - best-effort DB sync after stop
+        logger.warning('Failed to sync stopped project status for %s', project_id)
+    return {'cancelled': True, 'stopped_active': stopped}
 
 # yt-dlp 在后处理里跑 ffmpeg 合并时不再回调下载进度。百分比停在封顶的 99，
 # 界面会一直像卡在「下载中」。这里改阶段文案，不把合并伪装成下载条还在往前走。
@@ -818,8 +1046,9 @@ def _apply_strategy(draft, strategy_id, *, burned_subtitles=False, layout=None, 
     return Draft.model_validate(value)
 
 
-def _complete_thought_bounds(project_id, clips):
+def _complete_thought_bounds(project_id, clips, *, refine_indices=None):
     """Clip bounds that start and end on complete sentences, and complete thoughts when a text model is set up."""
+    from backend.core.job_budget import JobDurationExceeded, budget_expired, clip_job_active, clip_step_budget
     from backend.services.studio import boundaries
     try:
         from backend.services.publish_export import _load_srt_entries
@@ -844,7 +1073,17 @@ def _complete_thought_bounds(project_id, clips):
             # Optional silence snapping must never abort production if ffprobe/ffmpeg
             # hits a transient Windows OSError (PYTHON-FASTAPI-8K).
             logger.warning('audio silence probe unavailable for project %s; continuing without silence snap', project_id)
-        return boundaries.refine_clips(rows, clips, call, silences)
+        try:
+            refine_kwargs = {'refine_indices': refine_indices} if refine_indices is not None else {}
+            if clip_job_active():
+                with clip_step_budget(120, reserve_seconds=60):
+                    return boundaries.refine_clips(rows, clips, call, silences, **refine_kwargs)
+            return boundaries.refine_clips(rows, clips, call, silences, **refine_kwargs)
+        except JobDurationExceeded:
+            if budget_expired():
+                raise
+            logger.warning('Boundary refinement step budget exhausted for project %s; keeping sentence bounds', project_id)
+            return [boundaries.sentence_bounds(rows, s, e, silences) for s, e in clips]
 
 
 MAX_DRAFT_OVERLAP = 0.5  # share of the shorter clip two content drafts may have in common
@@ -899,7 +1138,12 @@ def _drafts_from_content_clips(
         picked.append((clip, start, end))
     if not picked:
         return []
-    bounds = _complete_thought_bounds(project_id, [(s, e) for _, s, e in picked])
+    clip_spans = [(s, e) for _, s, e in picked]
+    if len(picked) > AUTO_RENDER_LIMIT:
+        top_order = sorted(range(len(picked)), key=lambda i: _score(picked[i][0]), reverse=True)
+        bounds = _complete_thought_bounds(project_id, clip_spans, refine_indices=set(top_order[:AUTO_RENDER_LIMIT]))
+    else:
+        bounds = _complete_thought_bounds(project_id, clip_spans)
     win_start = win_end = None
     if isinstance(window, dict) and window.get('end') is not None:
         try:
@@ -948,6 +1192,38 @@ def _drafts_from_content_clips(
 
 def _content_drafts(project_id, plan, video, platforms=()):
     """Create drafts once from the selected content route, before platform derivation."""
+    try:
+        from backend.services.studio.features import auto_edit_v1_enabled
+        state = store.read(project_id) or {}
+        gen = state.get('generation') or {}
+        features = gen.get('features') or {}
+        workflow_mode = gen.get('workflow_mode')
+        if not workflow_mode:
+            from backend.core.database import SessionLocal
+            from backend.models.project import Project
+            with SessionLocal() as db:
+                proj = db.query(Project).filter(Project.id == project_id).first()
+                workflow_mode = ((getattr(proj, 'processing_config', None) or {}).get('smart_import') or {}).get('workflow_mode')
+        if workflow_mode == 'auto_edit' and auto_edit_v1_enabled(features):
+            from backend.services.studio import auto_edit
+            if not _project_has_subtitle(project_id):
+                try:
+                    from backend.utils.speech_recognizer import generate_subtitle_for_video
+                    generate_subtitle_for_video(video, output_path=video.parent / 'input.srt')
+                except Exception as asr_exc:  # noqa: BLE001 — keep Auto Edit resilient if ASR unavailable
+                    logger.warning('Auto Edit transcription skipped on %s: %s', project_id, asr_exc)
+            prefs = Preferences.model_validate(plan['preferences'])
+            source_duration = float(plan.get('source_duration') or intelligence._probe(video).get('duration') or 0)
+            return auto_edit.build_auto_edit_draft(
+                project_id,
+                video,
+                prefs,
+                source_duration=source_duration,
+                title=str(plan.get('title') or ''),
+                window=(plan.get('overrides') or {}).get('source_window'),
+            )
+    except Exception as exc:  # noqa: BLE001 — fail-safe back to classic clip route
+        logger.warning('Auto Edit v1 branch degraded to classic clip route on %s: %s', project_id, exc)
     route = plan.get('recommended_analysis', 'subtitle')
     prefs = Preferences.model_validate(plan['preferences'])
     if route == 'subtitle' or prefs.goal == 'content':
@@ -1024,12 +1300,13 @@ def _content_drafts(project_id, plan, video, platforms=()):
     if not intelligence.ready():
         raise UserFacingError('请先在设置中配置视觉理解模型')
     try:
-        if plan.get('content_type') == 'gameplay' and prefs.goal == 'highlight':
-            events, coverage = analyze(video, prefs, gameplay=True)
-        else:
-            events, coverage = analyze(video, prefs)
-        drafts = make_drafts(events, prefs, plan.get('overrides', {}).get('instruction', ''), source_duration=intelligence._probe(video).get('duration'))
         window = (plan.get('overrides') or {}).get('source_window')
+        analyze_kwargs = {'window': window} if isinstance(window, dict) and window.get('end') is not None else {}
+        if plan.get('content_type') == 'gameplay' and prefs.goal == 'highlight':
+            events, coverage = analyze(video, prefs, gameplay=True, **analyze_kwargs)
+        else:
+            events, coverage = analyze(video, prefs, **analyze_kwargs)
+        drafts = make_drafts(events, prefs, plan.get('overrides', {}).get('instruction', ''), source_duration=intelligence._probe(video).get('duration'))
         if isinstance(window, dict) and window.get('end') is not None:
             try:
                 win_start = float(window.get('start', 0) or 0)
@@ -1094,18 +1371,24 @@ def _source_has_burned_subtitles(project_id, video=None):
     return found
 
 
-def _caption_mask(project_id, strategy_id):
+def _caption_mask(project_id, strategy_id, *, requested_language=None):
     """The burned caption band to blur out of this version, or None.
 
-    An English platform must not show the source's Chinese (or other non-English) captions:
-    the band is blurred and the version is framed and captioned like a caption-free source.
+    An English platform must not show the source's Chinese (or other non-English) captions
+    unless the user explicitly requested a non-English output language: the band is blurred
+    and the version is framed and captioned like a caption-free source.
     """
     from backend.services.platform_strategy import platform_strategy
     generation = store.read(project_id).get('generation') or {}
     band, language = generation.get('burned_caption_band'), generation.get('burned_caption_language')
     if not (generation.get('source_has_burned_subtitles') and band and language and language != 'en'):
         return None
-    return list(band) if platform_strategy(strategy_id).audience_language == 'en' else None
+    target_audience = (
+        requested_language
+        if requested_language in ('zh', 'en', 'ja')
+        else platform_strategy(strategy_id).audience_language
+    )
+    return list(band) if target_audience == 'en' else None
 
 
 BURNED_LANGUAGE_PROMPT = (
@@ -1251,7 +1534,7 @@ def _apply_framing(project_id, value, strategy_id, video, burned, cache, portrai
         return value, None
     interview = strategy.template == 'interview_zh'
     fallback_layout = 'window' if interview else 'blur'
-    if burned and _caption_mask(project_id, strategy_id):
+    if burned and _caption_mask(project_id, strategy_id, requested_language=value.get('language')):
         burned = False  # the band is blurred out, so cropping cannot cut captions anyone reads
     if burned:
         plain = [{**scene, 'crop_x': None, 'crop_track': None, 'framing_source': None, 'framing_adjusted': False} for scene in value['scenes']]
@@ -1271,7 +1554,26 @@ def _apply_framing(project_id, value, strategy_id, video, burned, cache, portrai
     if scenes is None:
         # Drop tracks inherited from another platform's framing: they were computed for a different window.
         plain = [{**scene, 'crop_x': None, 'crop_track': None, 'framing_source': None, 'framing_adjusted': False} for scene in value['scenes']]
-        return {**value, 'scenes': plain, 'layout': fallback_layout}, framing
+        layout = fallback_layout
+        explicit_layout = None
+        try:
+            explicit_layout = (store.read(project_id).get('generation') or {}).get('portrait_layout')
+        except Exception:  # noqa: BLE001 - unit tests without persisted project state
+            explicit_layout = None
+        if explicit_layout in ('crop', 'blur'):
+            layout = explicit_layout
+        elif not interview and layout == 'blur':
+            # #796: an already-vertical source (height > width) should not get blurred top/bottom
+            # bars when no face track is available; keep 'crop' to fill 9:16 cleanly.
+            try:
+                from backend.services.publish_export import _probe
+                info = _probe(video) or {}
+                sw, sh = int(info.get('width') or 0), int(info.get('height') or 0)
+                if sw > 0 and sh > 0 and sh > sw:
+                    layout = 'crop'
+            except Exception:  # noqa: BLE001
+                pass
+        return {**value, 'scenes': plain, 'layout': layout}, framing
     layout = 'crop' if portrait_crop or not interview else 'window'
     return {**value, 'scenes': scenes, 'layout': layout}, framing
 
@@ -1295,6 +1597,7 @@ def _audience_title(value, strategy_id, post, *, source_lang=None, burned_langua
         platform_strategy(strategy_id).audience_language,
         source_lang or 'other',
         burned_language=burned_language,
+        requested_language=value.get('language'),
     )
     if audience != 'en' or not CJK.search(value.get('title') or ''):
         return value
@@ -1331,7 +1634,8 @@ def _posts_for(project_id, items, cache):
         lines = [line['text'] for line in packaging.draft_lines(cache['entries'], value['scenes'])]
         title = ((value.get('packaging') or {}).get('title_lines') and ''.join(value['packaging']['title_lines'])) or value.get('title', '')
         posts = post_copy.build_posts(title, lines, platforms, source=cache.get('names', ''),
-                                      burned_language=cache.get('burned_language'))
+                                      burned_language=cache.get('burned_language'),
+                                      requested_language=value.get('language'))
         if (cache.get('gameplay') and 'original' in posts
                 and value.get('origin') in ('subtitle-highlight', 'visual-highlight')):
             # The original-format publish card shares the reviewed clip title.
@@ -1614,7 +1918,12 @@ def _prefetch_packaging(project_id, items, burned, cache):
     first = {}
     for strategy_id, value in items:
         strategy = _project_strategy(project_id, strategy_id)
-        key = (tuple((scene['start'], scene['end']) for scene in value['scenes']), strategy.template, strategy.audience_language)
+        key = (
+            tuple((scene['start'], scene['end']) for scene in value['scenes']),
+            strategy.template,
+            strategy.audience_language,
+            value.get('language') or 'source',
+        )
         first.setdefault(key, (strategy_id, value))
     def one(item):
         ensure_clip_job_budget()
@@ -1637,7 +1946,7 @@ def _apply_packaging(project_id, value, strategy_id, burned, cache, *, allow_mod
     reuses it. Only the subtitle rows this draft uses are sent.
     """
     strategy = _project_strategy(project_id, strategy_id)
-    mask = _caption_mask(project_id, strategy_id) if burned else None
+    mask = _caption_mask(project_id, strategy_id, requested_language=value.get('language')) if burned else None
     value = {**{key: item for key, item in value.items() if key != 'caption_mask'}, **({'caption_mask': mask} if mask else {})}
     if mask:
         burned = False
@@ -1645,7 +1954,12 @@ def _apply_packaging(project_id, value, strategy_id, burned, cache, *, allow_mod
         return {key: item for key, item in value.items() if key != 'packaging'}  # never inherit another template's packaging
     from backend.services.studio import packaging
     _packaging_inputs(project_id, cache)
-    key = (tuple((scene['start'], scene['end']) for scene in value['scenes']), strategy.template, strategy.audience_language)
+    key = (
+        tuple((scene['start'], scene['end']) for scene in value['scenes']),
+        strategy.template,
+        strategy.audience_language,
+        value.get('language') or 'source',
+    )
     if key not in cache:
         lines = packaging.draft_lines(cache['entries'], value['scenes'])
         used = cache.setdefault('palettes', [])
@@ -1695,6 +2009,8 @@ def _still_this_run(data, attempt_id, run_id) -> bool:
     generation = data.get('generation') or {}
     if attempt_id is not None and generation.get('attempt_id') != attempt_id:
         return False
+    if _is_cancelled_record(analysis) or _is_cancelled_record(generation):
+        return False
     open_now = attempts.current(data)
     if attempt_id is not None and open_now and open_now.get('attempt_id') != attempt_id:
         return False
@@ -1704,6 +2020,7 @@ def _still_this_run(data, attempt_id, run_id) -> bool:
 @_tracked('production')
 def _auto_generate(project_id, plan):
     """Produce and render platform variants after the cheap screening pass."""
+    from backend.core import project_cancellation
     from backend.core.job_budget import suspend_clip_job_budget
     started = monotonic()
     state = store.read(project_id)
@@ -1718,6 +2035,8 @@ def _auto_generate(project_id, plan):
         derived_drafts, variants, events, coverage = _initial_derive(project_id, plan, video, generation, platforms, branding, skipped)
 
         def persist(data):
+            if _is_cancelled_record(data.get('analysis')) or _is_cancelled_record(data.get('generation')):
+                raise project_cancellation.JobStopped(project_id)
             if not _still_this_run(data, attempt_id, run_id):
                 raise store.ConflictError('这次制作已结束')
             data['drafts'].extend({**draft, 'updated_at': store.now()} for draft in derived_drafts)
@@ -1736,6 +2055,8 @@ def _auto_generate(project_id, plan):
         if not variants:
             raise UserFacingError('只找到适合作为素材的短高光，已保存在下方片段列表中，可继续剪辑。')
         _dispatch_pending_variants(project_id)
+    except project_cancellation.JobStopped:
+        return
     except Exception as error:
         with suspend_clip_job_budget():
             _fail_generation(project_id, error, started, skipped, attempt_id, run_id)
@@ -2267,10 +2588,15 @@ def _submit_on_demand(project_id, variant_id, attempt_id):
 
 @_tracked('production')
 def _produce_on_demand(project_id, variant_id):
+    from backend.core import project_cancellation
     from backend.core.job_budget import JobDurationExceeded, suspend_clip_job_budget
+    preparation_run_id = None
     try:
         state = store.read(project_id)
         variant = next(item for item in state['output_variants'] if item['id'] == variant_id)
+        preparation_run_id = variant.get('preparation_run_id')
+        if variant.get('status') == 'cancelled':
+            return
         raw = next(item for item in state['drafts'] if item['id'] == variant['draft_id'])
         video = source(project_id)
         burned = _source_has_burned_subtitles(project_id, video)
@@ -2300,18 +2626,39 @@ def _produce_on_demand(project_id, variant_id):
         ).model_dump()
 
         def ready(data):
+            target = next((item for item in data.get('output_variants', []) if item['id'] == variant_id), None)
+            if not target or target.get('status') == 'cancelled':
+                return False
+            if preparation_run_id and target.get('preparation_run_id') != preparation_run_id:
+                return False
             for index, item in enumerate(data['drafts']):
                 if item['id'] == draft['id']:
                     data['drafts'][index] = {**draft, 'updated_at': store.now()}
-            target = next(item for item in data['output_variants'] if item['id'] == variant_id)
             if framed:
                 target['framing'] = framed
             if (_content_key(value), strategy_id) in posts:
                 target['post'] = posts[_content_key(value), strategy_id]
             target['status'] = 'queued'  # ready: only now may a dispatcher render it
             target.pop('instance', None)
-        store.change(project_id, ready)
-        _dispatch_pending_variants(project_id)
+            return True
+        if store.change(project_id, ready):
+            _dispatch_pending_variants(project_id)
+    except project_cancellation.JobStopped:
+        with project_cancellation.record_stop():
+            def cancelled(data):
+                target = next((item for item in data.get('output_variants', []) if item['id'] == variant_id), None)
+                if not target:
+                    return
+                if preparation_run_id and target.get('preparation_run_id') != preparation_run_id:
+                    return
+                if target.get('status') == 'preparing':
+                    target.update(status='cancelled', needs_prepare=True)
+                    target.pop('instance', None)
+            try:
+                store.change(project_id, cancelled)
+            except (FileNotFoundError, project_cancellation.ProjectDeleted):
+                pass
+        return
     except Exception as error:
         with suspend_clip_job_budget():
             store.raise_owned_read_error(error)  # noqa: BLE001 - the variant shows the failure and can be retried
@@ -2321,13 +2668,18 @@ def _produce_on_demand(project_id, variant_id):
             message = str(error) if isinstance(error, JobDurationExceeded) else '这条成片准备失败，请重试'
 
             def failed(data):
-                target = next(item for item in data['output_variants'] if item['id'] == variant_id)
+                target = next((item for item in data.get('output_variants', []) if item['id'] == variant_id), None)
+                if not target or target.get('status') == 'cancelled':
+                    return False
+                if preparation_run_id and target.get('preparation_run_id') != preparation_run_id:
+                    return False
                 target.update(status='failed', error=message, error_code=code, needs_prepare=True)
                 target.pop('instance', None)
                 _finish_generation(data)
+                return True
             try:
-                store.change(project_id, failed)
-                sync_project_completion(project_id)
+                if store.change(project_id, failed):
+                    sync_project_completion(project_id)
             except Exception:  # noqa: BLE001 - never lose the failure silently inside the executor
                 logger.exception('Could not record the on-demand failure')
 
@@ -2385,7 +2737,7 @@ def resumable_failed_variants(state) -> list[dict]:
     if not render_interrupted:
         return []
     draft_ids = {d.get('id') for d in (state.get('drafts') or []) if isinstance(d, dict) and d.get('id')}
-    failed = [item for item in variants if item.get('status') == 'failed' and item.get('draft_id') in draft_ids]
+    failed = [item for item in variants if item.get('status') in ('failed', 'cancelled') and item.get('draft_id') in draft_ids]
     return failed
 
 
@@ -2403,7 +2755,7 @@ def retry_failed_variants(project_id, retry=None):
 
     def update(data):
         draft_ids = {d.get('id') for d in (data.get('drafts') or []) if isinstance(d, dict) and d.get('id')}
-        targets = [item for item in data.get('output_variants', []) if item.get('id') in candidate_ids and item.get('status') == 'failed' and item.get('draft_id') in draft_ids]
+        targets = [item for item in data.get('output_variants', []) if item.get('id') in candidate_ids and item.get('status') in ('failed', 'cancelled') and item.get('draft_id') in draft_ids]
         if not targets:
             raise UserFacingError('没有可继续渲染的未完成版本')
         receipt = _variant_attempt(data, retry, targets[0])
@@ -2453,7 +2805,7 @@ def retry_variant(project_id, variant_id, retry=None):
     variant = next((item for item in state.get('output_variants', []) if item['id'] == variant_id), None)
     if not variant:
         raise FileNotFoundError('成片版本不存在')
-    if variant.get('status') != 'failed':
+    if variant.get('status') not in ('failed', 'cancelled'):
         raise UserFacingError('只有失败的成片版本可以重试')
     raw = next((item for item in state.get('drafts', []) if item['id'] == variant['draft_id']), None)
     if not raw:
@@ -2461,7 +2813,7 @@ def retry_variant(project_id, variant_id, retry=None):
     if variant.get('needs_prepare'):
         def prepare(data):
             item = next(value for value in data['output_variants'] if value['id'] == variant_id)
-            if item.get('status') != 'failed':
+            if item.get('status') not in ('failed', 'cancelled'):
                 raise UserFacingError('只有失败的成片版本可以重试')
             receipt = _variant_attempt(data, retry, item)
             data['analysis'] = {**store.attempt_identity(data.get('analysis'), data.get('generation')), **_carried_progress(data.get('analysis')), 'status': 'running', 'phase': 'rendering', 'run_id': receipt['run_id'], 'message': '正在重试成片版本', 'instance': store.INSTANCE, 'created_at': store.now()}
@@ -2471,7 +2823,7 @@ def retry_variant(project_id, variant_id, retry=None):
         return next(item for item in store.read(project_id)['output_variants'] if item['id'] == variant_id)
     def update(data):
         item = next(value for value in data['output_variants'] if value['id'] == variant_id)
-        if item.get('status') != 'failed':
+        if item.get('status') not in ('failed', 'cancelled'):
             raise UserFacingError('只有失败的成片版本可以重试')
         item.update(status='queued', render_attempt_id=uuid.uuid4().hex)
         item.pop('render_dispatch_claimed', None)
@@ -2557,6 +2909,9 @@ def inspect_project(project_id, options, url=None, browser=None, *, producer=Non
             'output_captions': load_output_captions().enabled,
             'auto_start': options.auto_start,
             'portrait_style': options.portrait_style,
+            **({'portrait_layout': options.portrait_layout} if getattr(options, 'portrait_layout', 'auto') != 'auto' else {}),
+            **({'workflow_mode': options.workflow_mode} if getattr(options, 'workflow_mode', 'clip') not in (None, '', 'clip') else {}),
+            **({'motion_skin': options.motion_skin} if getattr(options, 'motion_skin', 'kinetic_frameless') not in (None, '', 'kinetic_frameless') else {}),
             **({'html_template': options.html_template} if getattr(options, 'html_template', None) else {}),
             **({'recommended_template': options.recommended_template} if getattr(options, 'recommended_template', None) else {}),
             **({'accepted_recommendation': options.html_template == options.recommended_template} if getattr(options, 'recommended_template', None) and getattr(options, 'html_template', None) else {}),
@@ -2803,7 +3158,14 @@ def confirm_project(project_id, body):
         if plan.get('id') != body.plan_id or (state.get('analysis') or {}).get('status') != 'awaiting_confirmation':
             raise store.ConflictError('方案已变化或任务已开始，请刷新后确认')
         route = body.analysis_mode or plan.get('recommended_analysis', 'subtitle')
-        _check_production_route(project_id, route, body.goals)
+    # Run external preflight / ffprobe checks outside the global store lock so other projects stay responsive.
+    _check_production_route(project_id, route, body.goals)
+    with store.lock:
+        state = store.recover(project_id)
+        plan = state.get('plan') or {}
+        if plan.get('id') != body.plan_id or (state.get('analysis') or {}).get('status') != 'awaiting_confirmation':
+            raise store.ConflictError('方案已变化或任务已开始，请刷新后确认')
+        route = body.analysis_mode or plan.get('recommended_analysis', 'subtitle')
         previous = deepcopy(state)
         plan['confirmed_analysis'] = route
         plan['selected_goals'] = body.goals
@@ -2983,6 +3345,12 @@ def _produce_selected(project_id, plan, *, restore_source=None):
                             )
                             if drafts:
                                 store.change(project_id, lambda data, drafts=drafts: _add_confirmed_drafts(data, drafts))
+                        has_timed_clips = any(
+                            isinstance(c, dict) and c.get('start_time') and c.get('end_time')
+                            for c in (subtitle_clips or ())
+                        )
+                        if not drafts and has_timed_clips:
+                            raise ContentPipelineFailure('ANALYZE', '没有提取到可用片段，请重试或调整片段范围。', code='timeline_empty')
                     if goal == 'highlight':
                         from backend.services.studio.subtitle_highlights import make_highlights
                         drafts = make_highlights(subtitle_clips, prefs, intelligence._probe(video).get('duration'))

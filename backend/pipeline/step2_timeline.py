@@ -191,6 +191,8 @@ class TimelineExtractor:
                             )
                             chunk_report.update(self._last_parse_diagnostics)
                         if parsed_items:
+                            from backend.core.job_budget import touch_clip_job_progress
+                            touch_clip_job_progress()
                             chunk_report["outcome"] = "parsed"
                             chunk_output_path.write_text(
                                 json.dumps(parsed_items, ensure_ascii=False, indent=2), encoding='utf-8'
@@ -241,9 +243,20 @@ class TimelineExtractor:
         # 5. 程序化校正：对齐字幕边界 / 时长上下限 / 去重合并（docs/QUALITY_AND_PUBLISH_PLAN.md 线 1-B）
         if all_timeline_data:
             try:
-                from .quality import refine_timeline
+                from .quality import SHORT_MIN_CLIP_SEC, profile_from_srt, refine_timeline
+                import dataclasses
                 srt_entries = sorted(current_srt_entries, key=lambda cue: to_seconds(cue["start_time"]))
-                refined, report = refine_timeline(all_timeline_data, srt_entries, profile)
+                effective_profile = profile or profile_from_srt(srt_entries)
+                refined, report = refine_timeline(all_timeline_data, srt_entries, effective_profile)
+                if not refined and (len(all_timeline_data) >= 2 or profile is None) and effective_profile.min_clip_sec > SHORT_MIN_CLIP_SEC:
+                    relaxed = dataclasses.replace(effective_profile, min_clip_sec=SHORT_MIN_CLIP_SEC)
+                    refined, report = refine_timeline(all_timeline_data, srt_entries, relaxed)
+                    if refined:
+                        report["relaxed_min_clip_sec"] = SHORT_MIN_CLIP_SEC
+                        logger.info(
+                            "时间线校正放宽最短时长 %ss → %ss，保留 %d 段",
+                            effective_profile.min_clip_sec, SHORT_MIN_CLIP_SEC, len(refined),
+                        )
                 save_report({"step2": report}, self.metadata_dir)
                 self.extraction_report["minimum_seconds"] = report["profile"]["min_clip_sec"]
                 self.extraction_report["total_seconds"] = report["profile"]["total_sec"]
@@ -294,11 +307,20 @@ class TimelineExtractor:
             # Compatible endpoints sometimes retain the input envelope or omit
             # the array around one topic. Accept only unambiguous known shapes.
             if isinstance(parsed_response, dict):
-                arrays = [parsed_response[key] for key in ("timeline", "outline", "clips", "segments", "topics", "items")
-                          if isinstance(parsed_response.get(key), list)]
+                arrays = [
+                    parsed_response[key]
+                    for key in ("timeline", "timelines", "outline", "clips", "segments", "topics", "items", "results", "highlights", "data")
+                    if isinstance(parsed_response.get(key), list)
+                ]
                 if len(arrays) == 1:
                     parsed_response = arrays[0]
-                elif not arrays and all(key in parsed_response for key in ("start_time", "end_time")):
+                elif not arrays and (
+                    (
+                        any(k in parsed_response for k in ("start_time", "start", "begin_time", "begin", "from"))
+                        and any(k in parsed_response for k in ("end_time", "end", "finish_time", "to"))
+                    )
+                    or any(k in parsed_response for k in ("time_range", "timestamps", "time"))
+                ):
                     parsed_response = [parsed_response]
             
             if not isinstance(parsed_response, list):
@@ -315,13 +337,32 @@ class TimelineExtractor:
                     reasons["non_object"] += 1
                     continue
                 timeline_item = dict(raw_item)
-                # Some models preserve the input title instead of renaming it.
-                if 'outline' not in timeline_item and isinstance(timeline_item.get('title'), str):
-                    timeline_item['outline'] = timeline_item['title']
-                if 'start_time' not in timeline_item and 'start' in timeline_item:
-                    timeline_item['start_time'] = timeline_item['start']
-                if 'end_time' not in timeline_item and 'end' in timeline_item:
-                    timeline_item['end_time'] = timeline_item['end']
+                # Some models preserve the input title or use common alias keys.
+                if 'outline' not in timeline_item:
+                    for alias in ('title', 'topic', 'name', 'summary'):
+                        if isinstance(timeline_item.get(alias), str) and timeline_item[alias].strip():
+                            timeline_item['outline'] = timeline_item[alias]
+                            break
+                if 'start_time' not in timeline_item:
+                    for alias in ('start', 'begin_time', 'begin', 'from'):
+                        if alias in timeline_item and timeline_item[alias] is not None:
+                            timeline_item['start_time'] = timeline_item[alias]
+                            break
+                if 'end_time' not in timeline_item:
+                    for alias in ('end', 'finish_time', 'to'):
+                        if alias in timeline_item and timeline_item[alias] is not None:
+                            timeline_item['end_time'] = timeline_item[alias]
+                            break
+                if ('start_time' not in timeline_item or 'end_time' not in timeline_item):
+                    span = timeline_item.get('time_range') or timeline_item.get('timestamps') or timeline_item.get('time')
+                    if isinstance(span, (list, tuple)) and len(span) == 2:
+                        timeline_item.setdefault('start_time', span[0])
+                        timeline_item.setdefault('end_time', span[1])
+                    elif isinstance(span, str):
+                        parts = re.split(r'\s*(?:-->|->|~|—|–|-)\s*', span.strip(), maxsplit=1)
+                        if len(parts) == 2:
+                            timeline_item.setdefault('start_time', parts[0])
+                            timeline_item.setdefault('end_time', parts[1])
                 if 'outline' not in timeline_item or 'start_time' not in timeline_item or 'end_time' not in timeline_item:
                     reasons["missing_fields"] += 1
                     logger.warning("  > LLM返回的JSON对象格式不正确")
@@ -391,6 +432,10 @@ class TimelineExtractor:
             result = float(value)
         elif isinstance(value, str):
             value = value.strip()
+            if value.endswith(('s', 'S')) and re.fullmatch(r'\d+(?:[.,]\d+)?[sS]', value):
+                value = value[:-1]
+            # Normalize fractional precision beyond 3 digits (e.g. 00:01:23.456789 -> 00:01:23.456).
+            value = re.sub(r'([,.]\d{3})\d+$', r'\1', value)
             if re.fullmatch(r'\d+(?:[.,]\d{1,3})?', value):
                 result = float(value.replace(',', '.'))
             elif re.fullmatch(r'\d+:[0-5]\d(?:[,.]\d{1,3})?', value):
