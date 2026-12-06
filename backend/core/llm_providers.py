@@ -516,6 +516,9 @@ _KNOWN_THINKING_RELAY_HOSTS = frozenset({
     "infistar.cc",
     "siliconflow.cn",
     "openrouter.ai",
+    "poyo.ai",
+    "cometapi.com",
+    "novita.ai",
 })
 
 
@@ -540,6 +543,8 @@ def relay_thinking_chat_kwargs(base_url: Optional[str], request: Dict[str, Any])
         return request
     raw_model = (request.get("model") or "").strip().lower()
     bare_model = raw_model.rsplit("/", 1)[-1]
+    if thinking_param_rejected(base_url, bare_model):
+        return request
     if bare_model in QWEN_HYBRID_THINKING_MODELS:
         guarded = dict(request)
         extra = dict(guarded.get("extra_body") or {})
@@ -642,6 +647,15 @@ def _rejects_thinking_param(error: Any) -> bool:
     return any(tok in text for tok in (
         "enable_thinking", "thinking", "think", "reasoning_effort", "reasoning",
         "extra_body", "unrecognized", "unknown parameter", "unsupported",
+    ))
+
+
+def _rejects_response_format_400(error: Any) -> bool:
+    if getattr(error, "status_code", None) != 400:
+        return False
+    text = str(error or "").lower()
+    return any(tok in text for tok in (
+        "response_format", "json_object", "json_schema", "structured output",
     ))
 
 
@@ -811,6 +825,8 @@ class OpenAIProvider(LLMProvider):
                 # SDK retries reuse the original read timeout. A second POST can consume
                 # the time reserved for captions before a stream handle even exists.
                 client = client.with_options(max_retries=0)
+            effective_payload = payload
+            stripped_thinking = False
             try:
                 response = create_openai_chat(
                     client, payload, request_timeout, lambda: _budget_request_timeout(LLM_READ_TIMEOUT_SEC))
@@ -843,17 +859,28 @@ class OpenAIProvider(LLMProvider):
                             and asks_for_max_completion_tokens(error):
                         retry_payload = to_max_completion_tokens(payload)
                         logger.info("模型 %s 不支持 max_tokens，改用 max_completion_tokens 重试一次", sanitize_model(model))
+                    elif (
+                        getattr(error, "status_code", None) == 400
+                        and "response_format" in payload
+                        and _rejects_response_format_400(error)
+                    ):
+                        retry_payload = {k: v for k, v in payload.items() if k != "response_format"}
+                        logger.info("接口拒绝 response_format 参数，移除后重试一次 (%s)", sanitize_model(model))
                     elif getattr(error, "status_code", None) == 400 and (
-                        _rejects_thinking_param(error) or is_local_url(self.base_url)
+                        _strip_thinking_extra_body(payload) is not None
+                        or _rejects_thinking_param(error)
+                        or is_local_url(self.base_url)
                     ):
                         retry_payload = _strip_thinking_extra_body(payload)
                         if retry_payload is not None:
-                            if is_local_url(self.base_url):
-                                record_thinking_param_rejection(self.base_url, model)
+                            stripped_thinking = True
                             logger.info("接口拒绝关闭思考参数，移除 thinking/enable_thinking 后重试一次 (%s)", sanitize_model(model))
                         elif is_local_url(self.base_url) and payload.get("stream") is True:
                             retry_payload = {**payload, "stream": False}
                             logger.info("本地接口返回 400，改用非流式重试一次 (%s)", sanitize_model(model))
+                        elif is_local_url(self.base_url) and "response_format" in payload:
+                            retry_payload = {k: v for k, v in payload.items() if k != "response_format"}
+                            logger.info("本地接口返回 400，移除 response_format 后重试一次 (%s)", sanitize_model(model))
                     if retry_payload is None:
                         raise
                     # The manager reserved the first SDK call, not this compatibility
@@ -861,11 +888,44 @@ class OpenAIProvider(LLMProvider):
                     from backend.core.llm_degrade import consume_chunk_call
                     if not consume_chunk_call():
                         raise
+                    effective_payload = retry_payload
                     response = create_openai_chat(
-                        client, retry_payload,
+                        client, effective_payload,
                         _budget_request_timeout(LLM_READ_TIMEOUT_SEC),
                         lambda: _budget_request_timeout(LLM_READ_TIMEOUT_SEC))
+                    if stripped_thinking:
+                        record_thinking_param_rejection(self.base_url, model)
             collected = collect_sdk(response)
+            # Some OpenAI-compatible gateways (e.g. PoYo) accept stream=true with HTTP 200
+            # but immediately close an empty SSE stream in <500ms. Retry once non-streaming
+            # while keeping the corrected payload and job deadline watchdog intact.
+            if (
+                effective_payload.get("stream") is True
+                and not (collected.content or "").strip()
+                and collected.finish_reason not in ("length", "content_filter")
+            ):
+                from backend.core.llm_degrade import consume_chunk_call
+                from backend.core.llm_stream import buffered_completion
+                if consume_chunk_call():
+                    logger.info("流式响应返回空正文，改用非流式整包重试一次 (%s)", sanitize_model(model))
+                    non_stream_payload = {**effective_payload, "stream": False}
+                    use_buffered = hasattr(getattr(getattr(client, "chat", None), "completions", None), "with_streaming_response")
+                    if use_buffered:
+                        with buffered_completion():
+                            retry_resp = create_openai_chat(
+                                client,
+                                non_stream_payload,
+                                _budget_request_timeout(LLM_READ_TIMEOUT_SEC),
+                                lambda: _budget_request_timeout(LLM_READ_TIMEOUT_SEC),
+                            )
+                    else:
+                        retry_resp = create_openai_chat(
+                            client,
+                            non_stream_payload,
+                            _budget_request_timeout(LLM_READ_TIMEOUT_SEC),
+                            lambda: _budget_request_timeout(LLM_READ_TIMEOUT_SEC),
+                        )
+                    collected = collect_sdk(retry_resp)
             usage = collected.usage
             if usage:
                 logger.info(
@@ -947,6 +1007,7 @@ _GEMINI_RETIRED_PRESET_MODELS = frozenset({
 _GEMINI_FALLBACK_MODEL = "gemini-2.5-flash"
 _GEMINI_LITE_FALLBACK_MODEL = "gemini-2.5-flash-lite"
 _GEMINI_3X_PRIMARY_FALLBACK = "gemini-3.8-flash"
+_GEMINI_3X_SECONDARY_FALLBACK = "gemini-3.7-flash"
 _GEMINI_3X_LITE_FALLBACK = "gemini-3.5-flash-lite"
 
 
@@ -963,12 +1024,13 @@ def gemini_fallback_candidates(
     if status == 404:
         if bare in _GEMINI_RETIRED_PRESET_MODELS or bare.startswith(("gemini-3.", "gemini-3-")):
             pool = (_GEMINI_FALLBACK_MODEL, _GEMINI_3X_LITE_FALLBACK, _GEMINI_LITE_FALLBACK_MODEL)
-        elif bare.startswith("gemini-2.5-"):
-            # Google retired Gemini 2.5 for new keys on 2026-12-01; fall back to 3.x Flash tiers.
-            pool = (_GEMINI_3X_PRIMARY_FALLBACK, _GEMINI_3X_LITE_FALLBACK)
-        else:
-            return ()
-        return tuple(c for c in pool if c != bare)[:2]
+            return tuple(c for c in pool if c != bare)[:2]
+        if bare.startswith("gemini-2.5-"):
+            # Google retired Gemini 2.5 for new keys on 2026-12-01; fall back across 3.x Flash tiers
+            # so a transient 503 on gemini-3.8-flash still has two sibling tiers to recover through.
+            pool = (_GEMINI_3X_PRIMARY_FALLBACK, _GEMINI_3X_LITE_FALLBACK, _GEMINI_3X_SECONDARY_FALLBACK)
+            return tuple(c for c in pool if c != bare)[:3]
+        return ()
     if status == 429 and active_clip_job:
         pool = (
             (_GEMINI_LITE_FALLBACK_MODEL, _GEMINI_3X_LITE_FALLBACK)
@@ -978,11 +1040,11 @@ def gemini_fallback_candidates(
         return tuple(c for c in pool if c != bare)[:1]
     if status == 503 and active_clip_job:
         pool = (
-            (_GEMINI_LITE_FALLBACK_MODEL, _GEMINI_3X_LITE_FALLBACK)
+            (_GEMINI_LITE_FALLBACK_MODEL, _GEMINI_3X_LITE_FALLBACK, _GEMINI_3X_SECONDARY_FALLBACK)
             if bare == _GEMINI_FALLBACK_MODEL
-            else (_GEMINI_3X_LITE_FALLBACK, _GEMINI_LITE_FALLBACK_MODEL)
+            else (_GEMINI_3X_LITE_FALLBACK, _GEMINI_3X_SECONDARY_FALLBACK, _GEMINI_LITE_FALLBACK_MODEL)
         )
-        return tuple(c for c in pool if c != bare)[:1]
+        return tuple(c for c in pool if c != bare)[:2]
     return ()
 
 

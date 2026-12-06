@@ -11,6 +11,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from backend import __version__
+from backend.services import ytdlp_runtime as _ytdlp_runtime
+# Activate any user-installed yt-dlp hot-update before API routers import yt_dlp (Wave 1 1-9).
+_ytdlp_runtime.ensure_on_path()
 from backend.api.v1 import api_router
 from backend.api.v1.health import router as health_router
 from backend.core.database import engine
@@ -114,10 +117,11 @@ def create_app(mode: str = "web") -> FastAPI:
                 logger.info("已将 %s 条项目记录中的旧枚举值改写为当前版本可识别的值", changed)
         except Exception:
             logger.exception("清洗项目枚举旧值失败，列表读取会使用降级值")
+        recovered_projects: list[str] = []
         try:
             # 上次进程被结束时还在跑的 Studio 任务不会再继续：标为失败并写明原因（RC156 #13）
             from backend.services.studio.restart_recovery import reconcile_interrupted_projects
-            reconcile_interrupted_projects()
+            recovered_projects = reconcile_interrupted_projects()
         except Exception:
             logger.exception("Studio 重启恢复失败，打开项目时会再次尝试")
         try:
@@ -131,6 +135,11 @@ def create_app(mode: str = "web") -> FastAPI:
             cleanup_orphan_project_directories()
         except Exception:
             logger.exception("清理无数据库行的残留项目目录失败")
+        try:
+            from backend.services import video_encoder
+            video_encoder.warm_up_encoder_probe()
+        except Exception:
+            logger.debug("跳过硬件编码器后台预探测", exc_info=True)
         
         # 加载 API 密钥到环境变量
         api_key = get_api_key()
@@ -154,6 +163,12 @@ def create_app(mode: str = "web") -> FastAPI:
                 upload.wake()
             app.state.replay_validation = asyncio.create_task(maintain_twitch())
             app.state.obs.start()
+            if recovered_projects:
+                try:
+                    from backend.services.studio.restart_recovery import auto_resume_in_background
+                    auto_resume_in_background(recovered_projects)
+                except Exception:
+                    logger.exception("Studio 中断任务自动续跑失败，用户可在界面手动重试")
             logger.info("桌面模式：使用本地队列和 SQLite")
         else:
             logger.info("Web 模式：使用 Redis/Celery")

@@ -34,7 +34,7 @@ SUMMARY_KEYS = ('provider', 'config_source', 'attribution_source', 'model', 'bas
                 'billable_calls_before_failure', 'retry_count', 'degrade_count',
                 'llm_calls', 'prompt_tokens', 'completion_tokens', 'route', 'http_status', 'duration_ms',
                 'requested_goals', 'succeeded_goals', 'failed_goals', 'result_count', 'completed_variant_count',
-                'eta_initial_min', 'eta_error_ratio', 'resumed_from')
+                'eta_initial_min', 'eta_error_ratio', 'resumed_from', 'fallback_origin')
 
 
 class RetryRejected(ConflictError):
@@ -263,6 +263,15 @@ def settle(receipt, state, record, now=None, plan=None, base=None):
     # /#347: everything the terminal event projects is frozen here - the frontend never mixes in the live
     # workspace or plan for a receipt (a historical receipt must not borrow the current state's numbers).
     receipt['summary'] = {**(base or {}), **{k: record[k] for k in SUMMARY_KEYS if k in record and record[k] is not None}}
+    if not receipt['summary'].get('base_url_host'):
+        from backend.services.studio.failure_identity import PHASE_KEY, frozen_phase
+        phase_conn = frozen_phase(record.get(PHASE_KEY))
+        if (
+            phase_conn.get('base_url_host')
+            and (not receipt['summary'].get('provider') or phase_conn.get('provider') == receipt['summary'].get('provider'))
+            and (not receipt['summary'].get('config_source') or phase_conn.get('config_source') == receipt['summary'].get('config_source'))
+        ):
+            receipt['summary']['base_url_host'] = phase_conn['base_url_host']
     for key, value in (('recommendation_mode', own.get('mode')), ('analysis_mode', own.get('confirmed_analysis'))):
         if isinstance(value, str) and value:
             receipt['summary'][key] = value
@@ -303,7 +312,8 @@ def generation_summary(data, variants=None, started=None) -> dict:
     generation = data.get('generation') if isinstance(data.get('generation'), dict) else {}
     all_variants = [v for v in (data.get('output_variants') or [] if variants is None else variants) if isinstance(v, dict)]
     variants = [v for v in all_variants if v.get('status') != 'on_demand']
-    templates = {d.get('id'): d.get('packaging') for d in data.get('drafts') or [] if isinstance(d, dict)}
+    draft_by_id = {d.get('id'): d for d in data.get('drafts') or [] if isinstance(d, dict)}
+    templates = {did: d.get('packaging') for did, d in draft_by_id.items()}
     packaged = [templates.get(v.get('draft_id')) for v in variants if templates.get(v.get('draft_id'))]
     jobs = {j.get('job_id'): j for j in data.get('jobs') or [] if isinstance(j, dict)}
     def report(v):
@@ -357,6 +367,8 @@ def generation_summary(data, variants=None, started=None) -> dict:
         out['recommended_template'] = generation['recommended_template']
     if isinstance(generation.get('accepted_recommendation'), bool):
         out['accepted_recommendation'] = generation['accepted_recommendation']
+    if any((draft_by_id.get(v.get('draft_id')) or {}).get('fallback_origin') == 'local_quick_cut' for v in variants):
+        out['fallback_origin'] = 'local_quick_cut'
     return {k: v for k, v in out.items() if v is not None}
 
 
@@ -399,16 +411,23 @@ def reconcile(data, now=None):
             return
         # settle_generation and the receipt share round_outputs; the counts are taken from _owned_summary
         # (round_outputs again), so generation's completed_variant_count is not copied twice.
+        from backend.services.studio.failure_identity import PHASE_KEY
         record = {**{k: v for k, v in analysis.items() if k in SUMMARY_KEYS},
                   **{k: v for k, v in generation.items() if k != 'completed_variant_count'}}
+        if PHASE_KEY not in record and PHASE_KEY in analysis:
+            record[PHASE_KEY] = analysis[PHASE_KEY]
         settle(receipt, generation['status'], record, now, data.get('plan') if isinstance(data.get('plan'), dict) else None,
                base=_owned_summary(data))
     elif receipt['kind'] == 'production':
         if not receipt.get('run_id') or analysis.get('run_id') != receipt['run_id'] or analysis.get('phase') != 'production' \
                 or analysis.get('status') not in ('completed', 'failed'):
             return
+        drafts = [d for d in data.get('drafts') or [] if isinstance(d, dict)]
+        owned_ids = set(receipt.get('draft_ids') or ())
+        scoped_drafts = [d for d in drafts if d.get('id') in owned_ids] if owned_ids else drafts
+        prod_base = {'fallback_origin': 'local_quick_cut'} if any(d.get('fallback_origin') == 'local_quick_cut' for d in scoped_drafts) else None
         settle(receipt, analysis.get('outcome') if analysis.get('outcome') in TERMINAL else analysis['status'], analysis, now,
-               data.get('plan') if isinstance(data.get('plan'), dict) else None)
+               data.get('plan') if isinstance(data.get('plan'), dict) else None, base=prod_base)
 
 
 def public(receipt) -> dict:

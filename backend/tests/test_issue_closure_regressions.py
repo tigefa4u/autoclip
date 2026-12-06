@@ -13,9 +13,9 @@ from backend.utils.text_processor import TextProcessor
 @pytest.mark.own_whisper_status  # simulates its own Whisper runtime / model state
 def test_runtime_with_broken_native_dependency_is_not_installed(monkeypatch):
     monkeypatch.setattr(whisper_runtime, 'ensure_on_path', lambda: None)
-    def broken(name):
+    def broken():
         raise ImportError('DLL load failed')
-    monkeypatch.setattr(importlib, 'import_module', broken)
+    monkeypatch.setattr(whisper_runtime, '_probe_runtime_import', broken)
     monkeypatch.setattr(whisper_runtime, '_runtime_import_error', '')
     assert not whisper_runtime.is_installed()
     assert '依赖加载失败' in whisper_runtime.get_status()['message']
@@ -106,7 +106,7 @@ def test_youtube_subtitle_and_format_failures_recover_with_bounded_attempts(monk
     assert not calls[1]['writesubtitles']
     assert 'm3u8' in calls[2]['format']
     assert opts['writesubtitles'] is True
-    assert all(c['skip_unavailable_fragments'] is False and c['fragment_retries'] == 5 for c in calls)
+    assert all(c['skip_unavailable_fragments'] is False and c['fragment_retries'] == 8 for c in calls)
 
 
 def test_youtube_permanent_failure_is_not_silently_successful(monkeypatch):

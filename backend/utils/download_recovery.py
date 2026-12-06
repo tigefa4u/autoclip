@@ -1,4 +1,5 @@
 """Bounded media retries shared by legacy imports and Studio."""
+import urllib.request
 from urllib.parse import urlparse
 import yt_dlp
 from yt_dlp.cookies import CookieLoadError
@@ -27,6 +28,8 @@ from backend.utils.download_failure_observe import (
 # 于是报 “Giving up after 3 retries”（#410）。把这一次下载里的 rename 拉长到
 # 最多 8 次、合计约 9 秒；调用方显式传入的次数或 sleep 不覆盖。
 FILE_ACCESS_RETRIES = 8
+DEFAULT_RETRIES = 8
+DEFAULT_FRAGMENT_RETRIES = 8
 
 
 COOKIE_ACCESS_HINT = '无法读取浏览器登录信息。请完全退出该浏览器后再重试，或换一个已登录的浏览器。公开视频也可以不选浏览器。原素材已保留。'
@@ -47,6 +50,112 @@ _COOKIE_LOCK_OR_DPAPI_TOKENS = (
     'dpapi', 'v20', 'app-bound', 'app_bound', 'decrypt',
     'could not copy', 'permission denied', 'winerror 32', 'database is locked',
 )
+
+_PROXY_ERROR_TOKENS = (
+    'proxyerror', 'unable to connect to proxy', 'cannot connect to proxy',
+    'failed to connect to proxy', 'tunnel connection failed', 'proxy refused',
+    'proxy connection', 'socks',
+)
+
+_YT_CLIENT_FALLBACK_TOKENS = (
+    'sabr', 'n challenge', 'js challenge', 'po token',
+    'failed to extract any player response', 'unable to extract player',
+    'signature extraction failed', 'nsig extraction failed',
+)
+
+_YT_FALLBACK_PLAYER_CLIENTS = ['tv', 'web_safari']
+_YT_CLIENT_ESCAPE_LADDER: tuple[list[str], ...] = (
+    ['tv', 'web_safari'],
+    ['tv_embedded'],
+    ['ios'],
+    ['android'],
+    ['web_creator'],
+)
+
+_YT_720P_FALLBACK_FORMAT = (
+    'bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/'
+    'best[height<=720][ext=mp4]/best[height<=720]/best'
+)
+_NON_YT_720P_FALLBACK_FORMAT = 'best[height<=720]/best'
+
+_720P_DOWNGRADE_TOKENS = (
+    'requested format is not available',
+    'the downloaded file is empty',
+    'fragment',
+    'hls',
+    'm3u8',
+    'unable to download video data',
+    'did not get any data blocks',
+    'throttl',
+    'http error 500',
+    'http error 502',
+    'http error 503',
+)
+
+
+class _AttemptWarningLogger:
+    """Record yt-dlp warnings/errors per attempt while forwarding to any caller logger."""
+
+    def __init__(self, delegate=None):
+        self._delegate = delegate
+        self.messages: list[str] = []
+
+    def debug(self, msg):
+        if self._delegate is not None and hasattr(self._delegate, 'debug'):
+            self._delegate.debug(msg)
+
+    def info(self, msg):
+        if self._delegate is not None and hasattr(self._delegate, 'info'):
+            self._delegate.info(msg)
+
+    def warning(self, msg):
+        self.messages.append(str(msg))
+        if self._delegate is not None and hasattr(self._delegate, 'warning'):
+            self._delegate.warning(msg)
+
+    def error(self, msg):
+        self.messages.append(str(msg))
+        if self._delegate is not None and hasattr(self._delegate, 'error'):
+            self._delegate.error(msg)
+
+    def diagnostic_text(self) -> str:
+        return '\n'.join(self.messages).lower()
+
+
+def _should_retry_direct_without_proxy(text: str, opts: dict) -> bool:
+    """Retry once with proxy='' when yt-dlp failed through a configured system proxy."""
+    if opts.get('proxy') is not None:
+        return False
+    if not any(tok in text for tok in _PROXY_ERROR_TOKENS):
+        return False
+    try:
+        return bool(urllib.request.getproxies())
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _has_explicit_yt_client(opts: dict) -> bool:
+    yt_args = (opts.get('extractor_args') or {}).get('youtube') or {}
+    return bool(yt_args.get('player_client'))
+
+
+def _apply_youtube_fallback_client(opts: dict, step: int = 0) -> None:
+    """Switch YouTube extractor player_client along the escape ladder without mutating caller dicts."""
+    existing_args = dict(opts.get('extractor_args') or {})
+    yt_args = dict(existing_args.get('youtube') or {})
+    idx = max(0, min(int(step), len(_YT_CLIENT_ESCAPE_LADDER) - 1))
+    yt_args['player_client'] = list(_YT_CLIENT_ESCAPE_LADDER[idx])
+    existing_args['youtube'] = yt_args
+    opts['extractor_args'] = existing_args
+
+
+def _notify_ytdlp_auto_update(reason: str) -> None:
+    """Best-effort daily-throttled background yt-dlp hot-update trigger on 403/412/extractor failure."""
+    try:
+        from backend.services import ytdlp_runtime
+        ytdlp_runtime.maybe_auto_update_on_failure(reason, blocking=False)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _browser_cookie_permission_failure(error):
@@ -90,8 +199,8 @@ def recovery_options(options: dict) -> dict:
     """
     opts = dict(options)
     opts.setdefault('socket_timeout', 30)
-    opts.setdefault('retries', 5)
-    opts.setdefault('fragment_retries', 5)
+    opts.setdefault('retries', DEFAULT_RETRIES)
+    opts.setdefault('fragment_retries', DEFAULT_FRAGMENT_RETRIES)
     opts.setdefault('extractor_retries', 3)
     opts.setdefault('concurrent_fragment_downloads', 1)
     opts.setdefault('skip_unavailable_fragments', False)
@@ -109,10 +218,15 @@ def download_with_recovery(url: str, options: dict):
     opts = recovery_options(options)
     youtube = urlparse(url).hostname in {'youtube.com', 'www.youtube.com', 'm.youtube.com', 'music.youtube.com', 'youtu.be'}
     public_site = youtube or urlparse(url).hostname in {'bilibili.com', 'www.bilibili.com', 'm.bilibili.com', 'b23.tv'}
-    retried_subtitles = retried_format = retried_cookies = retried_non_hls = False
+    caller_explicit_yt_client = _has_explicit_yt_client(opts)
+    caller_requested_format = bool(str(opts.get('format') or '').strip())
+    retried_subtitles = retried_format = retried_cookies = retried_non_hls = retried_direct = retried_720p = False
+    yt_client_step = 0
     while True:
+        attempt_logger = _AttemptWarningLogger(opts.get('logger'))
+        attempt_opts = {**opts, 'logger': attempt_logger}
         try:
-            with yt_dlp.YoutubeDL(opts) as downloader:
+            with yt_dlp.YoutubeDL(attempt_opts) as downloader:
                 result = downloader.download([url])
             if result:
                 raise PipelineFailure(
@@ -131,9 +245,23 @@ def download_with_recovery(url: str, options: dict):
                     continue
                 _raise_cookie_access()
             text = str(error).lower()
+            diag = f"{text}\n{attempt_logger.diagnostic_text()}" if attempt_logger.messages else text
+            if not retried_direct and _should_retry_direct_without_proxy(diag, opts):
+                retried_direct = True
+                opts['proxy'] = ''
+                continue
             if not retried_subtitles and ('subtitle' in text or 'subtitles' in text) and (opts.get('writesubtitles') or opts.get('writeautomaticsub')):
                 retried_subtitles = True
                 opts.update(writesubtitles=False, writeautomaticsub=False)
+                continue
+            if (
+                youtube
+                and not caller_explicit_yt_client
+                and yt_client_step < len(_YT_CLIENT_ESCAPE_LADDER)
+                and any(tok in diag for tok in _YT_CLIENT_FALLBACK_TOKENS)
+            ):
+                _apply_youtube_fallback_client(opts, yt_client_step)
+                yt_client_step += 1
                 continue
             if youtube and not retried_format and any(code in text for code in (
                 'http error 403', 'http error 500', 'http error 502', 'http error 503',
@@ -142,21 +270,51 @@ def download_with_recovery(url: str, options: dict):
                 retried_format = True
                 opts['format'] = 'bestvideo[height<=1080][protocol*=m3u8]+bestaudio[protocol*=m3u8]/best[height<=1080][protocol*=m3u8]/best[ext=mp4]/best'
                 continue
+            if not youtube and not retried_format and 'requested format is not available' in text:
+                retried_format = True
+                opts['format'] = 'best[height<=1080]/best'
+                continue
             if youtube and not retried_non_hls and any(tok in text for tok in (
                 'fragment', 'hls', 'm3u8', 'unable to download video data', 'did not get any data blocks',
             )):
                 retried_non_hls = True
                 opts['format'] = 'bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080][ext=mp4]/best[ext=mp4]/best'
                 continue
+            if (
+                youtube
+                and not retried_720p
+                and (retried_format or retried_non_hls)
+                and (
+                    any(tok in text for tok in _720P_DOWNGRADE_TOKENS)
+                    or (caller_requested_format and 'http error 403' in text)
+                )
+            ):
+                retried_720p = True
+                opts['format'] = _YT_720P_FALLBACK_FORMAT
+                continue
+            if (
+                not youtube
+                and not retried_720p
+                and retried_format
+                and any(tok in text for tok in _720P_DOWNGRADE_TOKENS)
+            ):
+                retried_720p = True
+                opts['format'] = _NON_YT_720P_FALLBACK_FORMAT
+                continue
             if retried_cookies:
                 _raise_cookie_access()
             blocked = _BLOCKED_HTTP_ERROR.search(text)
             if blocked:
+                status_code = int(blocked[1])
+                if status_code in (403, 412):
+                    _notify_ytdlp_auto_update(f'http_{status_code}')
                 # The site refused this network/client (e.g. Bilibili 412 risk control on
                 # datacenter IPs). Expected and actionable: a stable code and a translated
                 # hint, never yt-dlp's English text, URL or response.
                 raise PipelineFailure('INGEST', SOURCE_BLOCKED_HINT, code=SOURCE_BLOCKED_CODE,
-                                      http_status=int(blocked[1])) from None
+                                      http_status=status_code) from None
+            if yt_client_step > 0 or any(tok in diag for tok in _YT_CLIENT_FALLBACK_TOKENS):
+                _notify_ytdlp_auto_update('extractor_challenge')
             kind = _link_failure(text)
             if kind:
                 code, hint = kind
@@ -180,10 +338,14 @@ def extract_info_with_recovery(url: str, options: dict):
     opts.pop('continuedl', None)
     youtube = urlparse(url).hostname in {'youtube.com', 'www.youtube.com', 'm.youtube.com', 'music.youtube.com', 'youtu.be'}
     public_site = youtube or urlparse(url).hostname in {'bilibili.com', 'www.bilibili.com', 'm.bilibili.com', 'b23.tv'}
-    retried_cookies = False
+    caller_explicit_yt_client = _has_explicit_yt_client(opts)
+    retried_cookies = retried_direct = False
+    yt_client_step = 0
     while True:
+        attempt_logger = _AttemptWarningLogger(opts.get('logger'))
+        attempt_opts = {**opts, 'logger': attempt_logger}
         try:
-            with yt_dlp.YoutubeDL(opts) as ydl:
+            with yt_dlp.YoutubeDL(attempt_opts) as ydl:
                 info = ydl.extract_info(url, download=False)
             if not isinstance(info, dict):
                 raise PipelineFailure(
@@ -200,12 +362,31 @@ def extract_info_with_recovery(url: str, options: dict):
                     continue
                 _raise_cookie_access()
             text = str(error).lower()
+            diag = f"{text}\n{attempt_logger.diagnostic_text()}" if attempt_logger.messages else text
+            if not retried_direct and _should_retry_direct_without_proxy(diag, opts):
+                retried_direct = True
+                opts['proxy'] = ''
+                continue
+            if (
+                youtube
+                and not caller_explicit_yt_client
+                and yt_client_step < len(_YT_CLIENT_ESCAPE_LADDER)
+                and any(tok in diag for tok in _YT_CLIENT_FALLBACK_TOKENS)
+            ):
+                _apply_youtube_fallback_client(opts, yt_client_step)
+                yt_client_step += 1
+                continue
             if retried_cookies:
                 _raise_cookie_access()
             blocked = _BLOCKED_HTTP_ERROR.search(text)
             if blocked:
+                status_code = int(blocked[1])
+                if status_code in (403, 412):
+                    _notify_ytdlp_auto_update(f'http_{status_code}')
                 raise PipelineFailure('INGEST', SOURCE_BLOCKED_HINT, code=SOURCE_BLOCKED_CODE,
-                                      http_status=int(blocked[1])) from None
+                                      http_status=status_code) from None
+            if yt_client_step > 0 or any(tok in diag for tok in _YT_CLIENT_FALLBACK_TOKENS):
+                _notify_ytdlp_auto_update('extractor_challenge')
             kind = _link_failure(text)
             if kind:
                 code, hint = kind
