@@ -169,7 +169,25 @@ reach the backend process (check you launched through `mise x` with
 
 ## 9. Branch context
 
-The `desktop` branch makes `src-tauri/tauri.conf.json` Linux-only (no
-`bundle.macOS` / `bundle.windows` / `plugins.updater.windows` / `.icns` /
-`.ico`). The Windows-gated Rust source (`#[cfg(windows)]`, `windows-sys`)
-stays in the tree — it is inert on Linux.
+The `desktop` branch tracks `upstream/main` with a **merge-safe layout**: it
+does not edit files upstream owns, so `git merge upstream/main` is
+conflict-free.
+
+- `src-tauri/tauri.conf.json` is **upstream's copy, unmodified**. The old
+  Linux-only prune (no `bundle.macOS` / `bundle.windows` /
+  `plugins.updater.windows` / `.icns` / `.ico`, commit `f08c5b00`) was
+  reverted: those icons are tracked and those bundle blocks are inert on
+  Linux (verified: `cargo tauri dev` boots fine with the upstream config).
+  Upstream's version bumps and CSP now arrive with the merge.
+- `frontend/src/i18n/locales/*.json` are upstream-owned. Indonesian
+  localizations for keys upstream ships in English live in the
+  **desktop-only** `frontend/src/i18n/overrides/id.json`, merged into the
+  effective catalog at load time (`ensureLocaleLoaded`) and in
+  `frontend/tests/i18n.test.cjs`. When a merge adds new keys, translate
+  them there; tests flag stale overrides (key renamed upstream) or CJK
+  leaking into values.
+- The Windows-gated Rust source (`#[cfg(windows)]`, `windows-sys`) stays in
+  the tree — it is inert on Linux.
+- `src-tauri/gen/schemas/capabilities.json` may drift from upstream: it is a
+  generated schema and desktop regenerates it for the pinned toolchain
+  (`dialog:default`). Not a merge conflict source.
