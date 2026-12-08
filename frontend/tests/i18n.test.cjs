@@ -8,6 +8,10 @@ const { createInstance } = require('i18next')
 const root = path.join(__dirname, '../src/i18n')
 const langs = ['zh','zh-TW','en','ja','ko','es','pt','ru','fr','id','tr','vi','de','it','pl','th','nl','uk','hi','ar']
 const catalogs = Object.fromEntries(langs.map(l => [l, JSON.parse(fs.readFileSync(path.join(root, 'locales', l + '.json'), 'utf8'))]))
+// Desktop-only Indonesian localizations (frontend/src/i18n/overrides/id.json).
+// locales/id.json is upstream-owned; the effective id catalog is the merge.
+const overrides = JSON.parse(fs.readFileSync(path.join(root, 'overrides', 'id.json'), 'utf8'))
+for (const [key, value] of Object.entries(overrides)) catalogs.id[key] = value
 test('locale JSON objects have no duplicate keys', () => {
   for (const lang of langs) {
     const source = ts.parseJsonText(lang + '.json', fs.readFileSync(path.join(root, 'locales', lang + '.json'), 'utf8'))
@@ -220,5 +224,22 @@ test('feedback disclosure tells every locale that send goes through PostHog', ()
       assert.ok(Object.hasOwn(catalogs[lang], key), `${lang}: ${key}`)
       assert.ok(catalogs[lang][key].includes('PostHog'), `${lang}: ${key}`)
     }
+  }
+})
+
+test('id overrides cover only keys that exist in the upstream catalog', () => {
+  const upstream = JSON.parse(fs.readFileSync(path.join(root, 'locales', 'id.json'), 'utf8'))
+  for (const key of Object.keys(overrides)) {
+    assert.ok(Object.hasOwn(upstream, key), `override key not in upstream id.json: ${key}`)
+    assert.notEqual(overrides[key], upstream[key], `override equals upstream English: ${key}`)
+  }
+})
+
+test('id overrides keep interpolation variables aligned and leak no CJK', () => {
+  const upstream = JSON.parse(fs.readFileSync(path.join(root, 'locales', 'id.json'), 'utf8'))
+  const placeholders = s => [...s.matchAll(/{{\s*([^}]+)\s*}}/g)].map(m => m[1]).sort()
+  for (const [key, value] of Object.entries(overrides)) {
+    assert.deepEqual(placeholders(value), placeholders(upstream[key]), `id override: ${key}`)
+    assert.ok(!/[\u4e00-\u9fff]/.test(value), `CJK leaked into id override: ${key}`)
   }
 })

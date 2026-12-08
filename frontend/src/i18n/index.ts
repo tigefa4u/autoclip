@@ -28,6 +28,14 @@ const localeLoaders: Record<Language, () => Promise<LocaleModule>> = {
   ar: () => import('./locales/ar.json'),
 }
 
+// Desktop-only Indonesian overrides (frontend/src/i18n/overrides/id.json).
+// upstream/main owns locales/*.json; this branch localizes keys upstream
+// ships in English without ever editing the shared catalog (merge-safe).
+// The override loader mirrors localeLoaders: lazy, one module per language.
+const localeOverrideLoaders: Partial<Record<Language, () => Promise<LocaleModule>>> = {
+  id: () => import('./overrides/id.json'),
+}
+
 export const languages = [
   { value: 'zh', label: '简体中文' }, { value: 'zh-TW', label: '繁體中文' },
   { value: 'en', label: 'English' },
@@ -75,8 +83,14 @@ export async function ensureLocaleLoaded(lang: Language): Promise<void> {
   if (existing) return existing
   const loader = localeLoaders[lang] || localeLoaders.en
   const task = loader()
-    .then((mod) => {
+    .then(async (mod) => {
       const bundle = (mod && typeof mod === 'object' && 'default' in mod ? mod.default : mod) as Record<string, string>
+      const overrideLoader = localeOverrideLoaders[lang]
+      if (overrideLoader) {
+        const overrideMod = await overrideLoader()
+        const overrides = (overrideMod && typeof overrideMod === 'object' && 'default' in overrideMod ? overrideMod.default : overrideMod) as Record<string, string>
+        Object.assign(bundle, overrides)
+      }
       i18n.addResourceBundle(lang, 'translation', bundle, true, true)
       loadedLocales.add(lang)
     })
