@@ -140,6 +140,10 @@ class LLMProvider(ABC):
         """
         pass
     
+    def close(self) -> None:
+        """Release underlying HTTP connection pools if any (default no-op)."""
+        return None
+
     def _build_full_input(self, prompt: str, input_data: Any = None) -> str:
         """构建完整的输入"""
         if input_data:
@@ -610,7 +614,7 @@ def _ollama_thinking_chat_kwargs(base_url: Optional[str], request: Dict[str, Any
         return request
     raw_model = (request.get("model") or "").strip().lower()
     bare_model = raw_model.rsplit("/", 1)[-1]
-    if not bare_model.startswith(("qwen3", "gemma4")):
+    if not bare_model.startswith(("qwen3", "gemma4", "deepseek-r1", "qwq")):
         return request
     if thinking_param_rejected(base_url, bare_model):
         return request
@@ -799,12 +803,29 @@ class OpenAIProvider(LLMProvider):
                     follow_redirects=False,
                     event_hooks={'request': [apply_headers]},
                 )
+            self._http_client = client_kwargs.get("http_client")
             self.client = openai.OpenAI(**client_kwargs)
         except ImportError:
             raise ImportError("请安装openai: pip install openai")
+
+    def close(self) -> None:
+        """Deterministically close the OpenAI SDK client and its underlying httpx.Client pool."""
+        client = getattr(self, "client", None)
+        if client is not None and callable(getattr(client, "close", None)):
+            try:
+                client.close()
+            except Exception:  # noqa: BLE001
+                pass
+        http_client = getattr(self, "_http_client", None)
+        if http_client is not None and callable(getattr(http_client, "close", None)):
+            try:
+                http_client.close()
+            except Exception:  # noqa: BLE001
+                pass
     
     def call(self, prompt: str, input_data: Any = None, **kwargs) -> LLMResponse:
         """调用OpenAI API"""
+        ephemeral_closables: List[Any] = []
         try:
             model = self.request_model()
             full_input = self._build_full_input(prompt, input_data)
@@ -835,6 +856,7 @@ class OpenAIProvider(LLMProvider):
                     try:
                         import openai
                         direct_http = _openai_http_client(trust_env=False)
+                        ephemeral_closables.append(direct_http)
                         direct_kwargs = {
                             "api_key": self.api_key,
                             "max_retries": 0,
@@ -844,6 +866,7 @@ class OpenAIProvider(LLMProvider):
                         if self.base_url:
                             direct_kwargs["base_url"] = self.base_url
                         direct_client = openai.OpenAI(**direct_kwargs)
+                        ephemeral_closables.append(direct_client)
                         logger.info("系统代理连接失败，尝试直连重试一次 (%s)", sanitize_model(model))
                         response = create_openai_chat(
                             direct_client,
@@ -889,10 +912,27 @@ class OpenAIProvider(LLMProvider):
                     if not consume_chunk_call():
                         raise
                     effective_payload = retry_payload
-                    response = create_openai_chat(
-                        client, effective_payload,
-                        _budget_request_timeout(LLM_READ_TIMEOUT_SEC),
-                        lambda: _budget_request_timeout(LLM_READ_TIMEOUT_SEC))
+                    try:
+                        response = create_openai_chat(
+                            client, effective_payload,
+                            _budget_request_timeout(LLM_READ_TIMEOUT_SEC),
+                            lambda: _budget_request_timeout(LLM_READ_TIMEOUT_SEC))
+                    except Exception as retry_err:
+                        if (
+                            stripped_thinking
+                            and is_local_url(self.base_url)
+                            and getattr(retry_err, "status_code", None) == 400
+                            and effective_payload.get("stream") is True
+                            and consume_chunk_call()
+                        ):
+                            logger.info("本地接口移除思考参数后仍返回 400，改用非流式重试一次 (%s)", sanitize_model(model))
+                            effective_payload = {**effective_payload, "stream": False}
+                            response = create_openai_chat(
+                                client, effective_payload,
+                                _budget_request_timeout(LLM_READ_TIMEOUT_SEC),
+                                lambda: _budget_request_timeout(LLM_READ_TIMEOUT_SEC))
+                        else:
+                            raise
                     if stripped_thinking:
                         record_thinking_param_rejection(self.base_url, model)
             collected = collect_sdk(response)
@@ -948,6 +988,14 @@ class OpenAIProvider(LLMProvider):
             promote_if_budget_spent(e)
             logger.error("OpenAI调用失败: %s", sanitize_exception_text(e))
             raise log_safe_exception(e) from None
+        finally:
+            for closable in reversed(ephemeral_closables):
+                close_fn = getattr(closable, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:  # noqa: BLE001
+                        pass
     
     def test_connection(self) -> bool:
         """测试OpenAI / 兼容接口连接"""
@@ -1011,6 +1059,23 @@ _GEMINI_3X_SECONDARY_FALLBACK = "gemini-3.7-flash"
 _GEMINI_3X_LITE_FALLBACK = "gemini-3.5-flash-lite"
 
 
+def gemini_low_thinking_kwargs(model: str) -> dict[str, Any]:
+    """Low-latency thinkingConfig hints for official Gemini models (2.5 uses budget=0; 3.x/4.x use level=LOW)."""
+    bare = (model or "").removeprefix("models/").strip().lower()
+    if bare.startswith("gemini-2.5-flash"):
+        return {"thinking_budget": 0}
+    if bare.startswith(("gemini-3.", "gemini-3-", "gemini-4.", "gemini-4-")):
+        return {"thinking_level": "LOW"}
+    return {}
+
+
+def _is_gemini_thinking_400(response: Any) -> bool:
+    if getattr(response, "status_code", None) != 400:
+        return False
+    text = (getattr(response, "text", "") or "").lower()
+    return any(tok in text for tok in ("thinking", "thinkingconfig", "thinkinglevel", "thinkingbudget"))
+
+
 def gemini_fallback_candidates(
     model: str,
     status: int | None,
@@ -1022,8 +1087,12 @@ def gemini_fallback_candidates(
     if not bare.startswith("gemini-"):
         return ()
     if status == 404:
+        if bare.startswith(("gemini-4.", "gemini-4-")):
+            pool = (_GEMINI_3X_PRIMARY_FALLBACK, _GEMINI_3X_LITE_FALLBACK, _GEMINI_3X_SECONDARY_FALLBACK)
+            return tuple(c for c in pool if c != bare)[:3]
         if bare in _GEMINI_RETIRED_PRESET_MODELS or bare.startswith(("gemini-3.", "gemini-3-")):
-            pool = (_GEMINI_FALLBACK_MODEL, _GEMINI_3X_LITE_FALLBACK, _GEMINI_LITE_FALLBACK_MODEL)
+            # Gemini 2.5 retired for new keys on 2026-12-01; stay on active 3.x Flash tiers first.
+            pool = (_GEMINI_3X_LITE_FALLBACK, _GEMINI_3X_PRIMARY_FALLBACK, _GEMINI_3X_SECONDARY_FALLBACK)
             return tuple(c for c in pool if c != bare)[:2]
         if bare.startswith("gemini-2.5-"):
             # Google retired Gemini 2.5 for new keys on 2026-12-01; fall back across 3.x Flash tiers
@@ -1073,7 +1142,7 @@ class GeminiProvider(LLMProvider):
             from backend.core.job_budget import clip_job_active, clip_job_read_timeout
             from backend.core.llm_stream import budget_watch
 
-            def _send(target_model: str):
+            def _send(target_model: str, *, allow_thinking_hint: bool = True):
                 payload = {
                     'model': target_model,
                     'messages': [{'role': 'user', 'content': full_input}],
@@ -1083,11 +1152,16 @@ class GeminiProvider(LLMProvider):
                     'max_completion_tokens': kwargs.get('max_completion_tokens'),
                     'response_format': kwargs.get('response_format'),
                 }
-                bare = target_model.removeprefix('models/').lower()
-                if clip_job_active() and bare.startswith('gemini-2.5-flash') and 'thinking_budget' not in kwargs:
-                    payload['thinking_budget'] = 0
-                elif kwargs.get('thinking_budget') is not None:
+                added_thinking_hint = False
+                if kwargs.get('thinking_budget') is not None:
                     payload['thinking_budget'] = kwargs['thinking_budget']
+                elif kwargs.get('thinking_level') is not None:
+                    payload['thinking_level'] = kwargs['thinking_level']
+                elif allow_thinking_hint and clip_job_active():
+                    hint = gemini_low_thinking_kwargs(target_model)
+                    if hint:
+                        payload.update(hint)
+                        added_thinking_hint = True
                 url, headers, body = gemini_transport.request(self.base_url, self.api_key, payload)
                 timeout = clip_job_read_timeout(LLM_READ_TIMEOUT_SEC)
                 req_timeout = (min(LLM_CONNECT_TIMEOUT_SEC, timeout), timeout)
@@ -1108,6 +1182,10 @@ class GeminiProvider(LLMProvider):
 
                 try:
                     return _read_post(requests.post)
+                except requests.HTTPError as http_exc:
+                    if added_thinking_hint and _is_gemini_thinking_400(getattr(http_exc, 'response', None)):
+                        return _send(target_model, allow_thinking_hint=False)
+                    raise
                 except requests.exceptions.RequestException as first_exc:
                     if not _should_retry_direct_without_proxy(first_exc, self.base_url):
                         raise
@@ -1116,6 +1194,10 @@ class GeminiProvider(LLMProvider):
                         direct_session.trust_env = False
                         try:
                             return _read_post(direct_session.post)
+                        except requests.HTTPError as direct_http_exc:
+                            if added_thinking_hint and _is_gemini_thinking_400(getattr(direct_http_exc, 'response', None)):
+                                return _send(target_model, allow_thinking_hint=False)
+                            raise
                         except requests.exceptions.RequestException:
                             raise first_exc from None
 

@@ -30,6 +30,7 @@ import { useProjectPolling } from '../hooks/useProjectPolling'
 import { apiConfigManager } from '../utils/apiConfig'
 import FailureHint from '../features/diagnostics/FailureHint'
 import { nextLiveFailure } from '../features/diagnostics/failureHintPolicy'
+import { shouldShowProjectListLoading } from './projectListLoading'
 
 const { Content } = Layout
 const { Title, Text } = Typography
@@ -69,6 +70,7 @@ export default function HomePage() {
   const { refreshNow } = useProjectPolling({
     onProjectsUpdate: (updatedProjects) => {
       setProjects(updatedProjects || [])
+      setLoading(false)
     },
     enabled: true,
     interval: 30000, // 30秒轮询一次，减少频繁请求
@@ -92,17 +94,9 @@ export default function HomePage() {
     }
   }, [projects])
 
-  useEffect(() => {
-    // 延迟加载项目，避免启动时立即发起大量请求
-    const timer = setTimeout(() => {
-      loadProjects()
-    }, 1000) // 延迟1秒加载
-    
-    return () => clearTimeout(timer)
-  }, [])
-
   const loadProjects = async () => {
-    setLoading(true)
+    // Returning from a project should refresh in the background, not turn the cached list into a spinner.
+    setLoading(useProjectStore.getState().projects.length === 0)
     try {
       // 从后端API获取真实项目数据
       const projects = await projectApi.getProjects()
@@ -228,6 +222,7 @@ export default function HomePage() {
   const interruptedProjects = filteredProjects.filter(
     p => (p.status === 'failed' || p.status === 'error') && p.error_code === 'service_restarted',
   )
+  const showProjectListLoading = shouldShowProjectListLoading(loading, projects.length)
   const resumeInterrupted = async (project: Project) => {
     if (resumingId) return
     setResumingId(project.id)
@@ -305,8 +300,8 @@ export default function HomePage() {
             </div>
 
             {/* 项目列表内容 */}
-             <div>
-               {loading ? (
+             <div aria-busy={loading || undefined}>
+               {showProjectListLoading ? (
                  <div style={{
                    textAlign: 'center',
                    padding: '72px 0',

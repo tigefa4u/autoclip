@@ -49,7 +49,7 @@ POSTHOG_ONLY_STUDIO_ERROR_CODES = frozenset({
 # Provider answers PostHog already records. They are not crashes.
 # 500 is not in this set: a local model-download failure is tagged 500 and must still
 # be reported. A provider 500 carries upstream_unavailable and is dropped by that tag.
-EXPECTED_PROVIDER_HTTP = frozenset({401, 402, 403, 404, 408, 409, 429, 502, 503, 504})
+EXPECTED_PROVIDER_HTTP = frozenset({400, 401, 402, 403, 404, 408, 409, 429, 502, 503, 504})
 EXPECTED_PROVIDER_UPSTREAM = frozenset({
     "invalid_key", "insufficient_quota", "permission_denied", "model_not_found",
     "bad_endpoint", "rate_limited", "upstream_unavailable", "output_truncated",
@@ -71,9 +71,11 @@ PIPELINE_STAGES = {"INGEST", "SUBTITLE", "ANALYZE", "HIGHLIGHT", "EXPORT", "DONE
 
 
 def studio_error_code(error: Exception) -> str:
-    from backend.core.project_cancellation import ServiceRestarted
+    from backend.core.project_cancellation import JobStopped, ServiceRestarted
     if type(error).__name__ == "JobDurationExceeded":
         return "job_budget"
+    if isinstance(error, JobStopped):
+        return 'cancelled'
     if isinstance(error, ServiceRestarted):
         return 'service_restarted'
     if type(error).__name__ == "QuotaExhausted":
@@ -83,8 +85,13 @@ def studio_error_code(error: Exception) -> str:
         return code if isinstance(code, str) and code in STUDIO_ERROR_CODES else "provider_error"
     from backend.services.studio.intelligence import VisionRequestError
     from backend.pipeline.failures import PipelineFailure
-    if isinstance(error, (VisionRequestError, PipelineFailure)) and error.code in STUDIO_ERROR_CODES:
-        return error.code
+    if isinstance(error, (VisionRequestError, PipelineFailure)):
+        if error.code in STUDIO_ERROR_CODES:
+            return error.code
+        if error.code in ("vision_unsupported", "invalid_input"):
+            return "validation"
+        if error.code == "insufficient_quota":
+            return "provider_error"
     from backend.core.failure_attribution import frozen_error_code
     frozen = frozen_error_code(error)  # the code a redaction boundary froze (timeout/connection)
     if frozen in STUDIO_ERROR_CODES:
@@ -132,8 +139,22 @@ def studio_error_code(error: Exception) -> str:
         PydanticValidationError = ()
     if PydanticValidationError and isinstance(error, PydanticValidationError):
         return "invalid_response"
+    if type(error).__name__ in ("DownloadError", "ExtractorError"):
+        from backend.utils import download_recovery
+        text = str(error or "")
+        mapped = download_recovery._link_failure(text) or download_recovery.classify_download_error_text(text)
+        if mapped and mapped[0] in STUDIO_ERROR_CODES:
+            return mapped[0]
+        lowered = text.lower()
+        if any(tok in lowered for tok in ("http error 403", "http error 412", "http error 429", "sign in", "cookies", "login", "captcha", "bot", "private", "age-restricted", "confirm your age")):
+            return "source_blocked"
+        if any(tok in lowered for tok in ("http error 404", "http error 410", "not found", "unavailable", "removed", "deleted")):
+            return "source_not_found"
+        return "source_unreadable"
     if isinstance(error, ValueError):
         return "validation"
+    if type(error) is RuntimeError and str(error).startswith("渲染镜头失败"):
+        return "frame_extract_failed"
     io_code = _local_io_code(error)
     if io_code:
         return io_code
@@ -236,6 +257,8 @@ def studio_failure_context(error: Exception, phase: str) -> dict:
         out["upstream_error_type"] = "insufficient_quota"
         out["quota_precheck"] = getattr(error, "quota_precheck", "exhausted") or "exhausted"
         out["billable_calls_before_failure"] = 0
+    elif getattr(error, "code", None) == "insufficient_quota" and "upstream_error_type" not in out:
+        out["upstream_error_type"] = "insufficient_quota"
     return out
 
 
@@ -315,7 +338,7 @@ def _import_monitoring_fields(event: dict, hint: Optional[dict]) -> tuple[Option
     指纹里只有 kind，没有错误正文。
     """
     try:
-        from backend.tasks.import_processing import (
+        from backend.pipeline.import_errors import (
             fingerprint_for_import_kind,
             import_failure_kind_for_type,
             kind_of_exception,
@@ -353,6 +376,20 @@ _PROACTOR_DISCONNECT_TYPES = frozenset({
 _PROACTOR_DISCONNECT_WINERRORS = frozenset({6, 64, 109, 995, 10022, 10038, 10052, 10053, 10054, 10058})
 _PROACTOR_MODULES = frozenset({"asyncio.proactor_events", "asyncio.windows_events"})
 _PROACTOR_FILENAMES = frozenset({"proactor_events.py", "windows_events.py"})
+_PROACTOR_ACCEPT_TEARDOWN_FUNCTIONS = frozenset({
+    "accept_coro",
+    "finish_accept",
+    "_accept_connection",
+    "_accept_connection2",
+})
+_PROACTOR_ACCEPT_TEARDOWN_TYPES = frozenset({
+    "OSError",
+    "ConnectionResetError",
+    "ConnectionAbortedError",
+    "BrokenPipeError",
+    "PermissionError",
+    "TimeoutError",
+})
 
 
 def _frame_is_proactor(filename: object, module: object) -> bool:
@@ -415,14 +452,33 @@ def _traceback_has_backend(exc: BaseException) -> bool:
     return False
 
 
-def _is_harmless_proactor_disconnect(event: dict, hint: Optional[dict]) -> bool:
-    """Drop peer-disconnect noise that never entered backend code.
+def _event_has_proactor_accept_frame(event: dict) -> bool:
+    return any(
+        frame.get("function") in _PROACTOR_ACCEPT_TEARDOWN_FUNCTIONS
+        and _frame_is_proactor(frame.get("filename") or frame.get("abs_path"), frame.get("module"))
+        for frame in _event_frames(event)
+    )
 
-    ConnectionResetError (WinError 10054), ConnectionAbortedError (10053) and
-    BrokenPipeError (109) are ignored only when the stack is asyncio's Proactor
-    and no backend frame is on it. The same types raised by application code,
+
+def _traceback_has_proactor_accept(exc: BaseException) -> bool:
+    tb = exc.__traceback__
+    while tb is not None:
+        code = tb.tb_frame.f_code
+        if code.co_name in _PROACTOR_ACCEPT_TEARDOWN_FUNCTIONS and _frame_is_proactor(code.co_filename, ""):
+            return True
+        tb = tb.tb_next
+    return False
+
+
+def _is_harmless_proactor_disconnect(event: dict, hint: Optional[dict]) -> bool:
+    """Drop peer-disconnect and accept-teardown noise that never entered backend code.
+
+    ConnectionResetError (WinError 10054), ConnectionAbortedError (10053),
+    BrokenPipeError (109), and accept_coro/finish_accept OSErrors during Windows
+    Proactor shutdown are ignored only when the stack is asyncio's Proactor and
+    no backend frame is on it. The same types raised by application code,
     including a protocol failure that unwinds through the Proactor, are reported.
-    Classification uses the exception class and winerror, never the message.
+    Classification uses the exception class, winerror and stdlib frame, never the message.
     """
     exc = None
     info = (hint or {}).get("exc_info") if hint else None
@@ -435,7 +491,14 @@ def _is_harmless_proactor_disconnect(event: dict, hint: Optional[dict]) -> bool:
     )
     winerror = getattr(exc, "winerror", None) if isinstance(exc, OSError) else None
     coded = isinstance(winerror, int) and winerror in _PROACTOR_DISCONNECT_WINERRORS
-    if not typed and not coded:
+    accept_teardown = (
+        (type_name in _PROACTOR_ACCEPT_TEARDOWN_TYPES or isinstance(exc, OSError))
+        and (
+            _event_has_proactor_accept_frame(event)
+            or (exc is not None and _traceback_has_proactor_accept(exc))
+        )
+    )
+    if not typed and not coded and not accept_teardown:
         return False
     on_proactor = _event_has_proactor_frame(event) or (exc is not None and _traceback_has_proactor(exc))
     if not on_proactor:
@@ -521,10 +584,27 @@ def _is_job_duration_exceeded(event: dict, hint: Optional[dict]) -> bool:
 
 
 def _is_benign_non_crash(event: dict, hint: Optional[dict]) -> bool:
-    """Drop benign user-initiated cancellations and expected reference-URL download rejections."""
+    """Drop benign user-initiated cancellations, expected <2GB disk guard, and reference-URL rejections."""
     exc_type = _exception_type_name(event, hint)
     if exc_type in {"ProjectDeleted", "JobStopped"}:
         return True
+    info = (hint or {}).get("exc_info") if hint else None
+    exc = info[1] if isinstance(info, tuple) and len(info) >= 2 and isinstance(info[1], BaseException) else None
+    if exc_type == "OSError" or isinstance(exc, OSError):
+        if exc is None or getattr(exc, "errno", None) == errno.ENOSPC:
+            for frame in _event_frames(event):
+                fn = frame.get("function")
+                mod = str(frame.get("module") or "")
+                fname = str(frame.get("filename") or frame.get("abs_path") or "").replace("\\", "/").rsplit("/", 1)[-1]
+                if fn == "check_heavy_job_disk_space" and (mod.endswith(".desktop_env_guard") or fname == "desktop_env_guard.py"):
+                    return True
+            tb = exc.__traceback__ if exc is not None else None
+            while tb is not None:
+                code = tb.tb_frame.f_code
+                fname = str(code.co_filename or "").replace("\\", "/").rsplit("/", 1)[-1]
+                if code.co_name == "check_heavy_job_disk_space" and fname == "desktop_env_guard.py":
+                    return True
+                tb = tb.tb_next
     if exc_type == "UserFacingError":
         for frame in _event_frames(event):
             fn = frame.get("function")
@@ -532,8 +612,6 @@ def _is_benign_non_crash(event: dict, hint: Optional[dict]) -> bool:
             fname = str(frame.get("filename") or frame.get("abs_path") or "").replace("\\", "/").rsplit("/", 1)[-1]
             if fn == "download_reference_url" and (mod.endswith(".cloner") or fname == "cloner.py"):
                 return True
-        info = (hint or {}).get("exc_info") if hint else None
-        exc = info[1] if isinstance(info, tuple) and len(info) >= 2 and isinstance(info[1], BaseException) else None
         tb = exc.__traceback__ if exc is not None else None
         while tb is not None:
             code = tb.tb_frame.f_code
@@ -594,6 +672,8 @@ def before_send(event: dict, hint: Optional[dict] = None) -> Optional[dict]:
     tags_preview = event.get("tags") or {}
     if tags_preview.get("error_code") in POSTHOG_ONLY_STUDIO_ERROR_CODES:
         return None
+    if tags_preview.get("error_code") == "disk" and tags_preview.get("phase") == "render":
+        return None  # pre-render local low-disk guard: already shown in UI and recorded in PostHog
     if tags_preview.get("error_code") in UNREPORTED_STUDIO_ERROR_CODES:
         # 1.5.9 1E: one synthetic crash-recovery event per dead instance is allowed through.
         if not (tags_preview.get("crash_recovery") == "true" and tags_preview.get("restart_reason") == "crash"):
@@ -717,6 +797,7 @@ POLLING_FUNCTIONS = frozenset({
     "get_ai_models",
     "workspace",
     "get_projects",
+    "get_project",
     "import_readiness",
     "template_clone_readiness",
     "nle_destinations",

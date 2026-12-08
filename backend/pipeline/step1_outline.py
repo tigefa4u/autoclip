@@ -139,7 +139,7 @@ class OutlineExtractor:
             raise PipelineFailure("SUBTITLE", f"字幕文件无法解析：{sanitize_exception_text(e)}", HINT_SUBTITLE) from e
         if not srt_data:
             logger.warning("SRT文件为空或解析失败")
-            raise PipelineFailure("SUBTITLE", "字幕文件为空，没有可分析的文本。", HINT_SUBTITLE)
+            raise PipelineFailure("SUBTITLE", "字幕文件为空，没有可分析的文本。", HINT_SUBTITLE, code="transcription_empty")
             
         # 1.5 时长画像：短视频不能套播客参数（#59）。写盘给 step2 / step3 复用
         from .quality import profile_from_srt, save_profile
@@ -443,12 +443,6 @@ class OutlineExtractor:
         logger.info("大纲已保存")
         return output_path
     
-    def load_outline(self, input_path: Path) -> List[Dict]:
-        """
-        从文件加载大纲
-        """
-        with open(input_path, 'r', encoding='utf-8') as f:
-            return json.load(f)
 
 def run_step1_outline(srt_path: Path, metadata_dir: Path = None, output_path: Optional[Path] = None, prompt_files: Dict = None) -> List[Dict]:
     """

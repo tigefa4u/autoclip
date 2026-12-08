@@ -1,7 +1,10 @@
 """Expose a completed immutable Studio export to the shared publishing workflow."""
-from backend.core.failure_codes import UserFacingError
-import re
 import math
+import re
+from functools import lru_cache
+from pathlib import Path
+
+from backend.core.failure_codes import UserFacingError
 from backend.pipeline.quality import to_srt_time
 from backend.services.studio import store
 
@@ -19,10 +22,64 @@ def export_cover_file(project_id, job):
     return stored_path(root / (slot + '.json'), root / (slot + '.jpg'))
 
 
-def public_job(project_id, job):
+@lru_cache(maxsize=64)
+def _probe_legacy_source(path: Path, size: int, modified_ns: int) -> dict:
+    from backend.services.publish_export import _probe
+    info = _probe(path)
+    if not info:
+        raise LookupError('Source video could not be probed')
+    return info
+
+
+def _legacy_source_info(project_id):
+    from backend.services.studio import jobs
+
+    try:
+        path = jobs.source(project_id)
+        stat = path.stat()
+        return _probe_legacy_source(path, stat.st_size, stat.st_mtime_ns)
+    except (OSError, ValueError, LookupError):
+        return {}
+
+
+def _legacy_preview_timeline(project_id, job, source_info=None):
+    from backend.services.studio.models import Scene
+    from backend.services.studio.packaging_render import timeline
+    from backend.services.studio.render import clamp_scenes_to_video_stream
+
+    snapshot = job.get('snapshot') or {}
+    try:
+        scenes = [
+            Scene(id=f'preview-{index}', start=scene['start'], end=scene['end'])
+            for index, scene in enumerate(snapshot.get('scenes') or [])
+        ]
+    except (KeyError, TypeError, ValueError):
+        return []
+    if not scenes:
+        return []
+    info = source_info() if source_info else _legacy_source_info(project_id)
+    return timeline(clamp_scenes_to_video_stream(scenes, info))
+
+
+def public_jobs(project_id, jobs):
+    # Reuse a failed probe for this workspace response only. A later refresh can retry.
+    @lru_cache(maxsize=1)
+    def source_info():
+        return _legacy_source_info(project_id)
+
+    return [public_job(project_id, job, source_info=source_info) for job in jobs]
+
+
+def public_job(project_id, job, *, source_info=None):
     public = {k: v for k, v in job.items() if k not in ('instance', 'snapshot')}
     if job.get('status') == 'completed' and re.fullmatch(r'[a-f0-9]{32}', job['job_id']):
         public['post'] = export_post(job)
+        result = job.get('result') or {}
+        spans = job.get('preview_timeline') or result.get('preview_timeline') or _legacy_preview_timeline(project_id, job, source_info)
+        if spans:
+            public['preview_timeline'] = spans
+        if 'preview_timeline' in result:
+            public['result'] = {key: value for key, value in result.items() if key != 'preview_timeline'}
         try:
             public['cover_revision'] = str(export_cover_file(project_id, job).stat().st_mtime_ns)
         except FileNotFoundError:
@@ -55,9 +112,23 @@ def output_variant_meta(project_id: str, variant_id: str):
     variant = next((item for item in data.get('output_variants', []) if item.get('id') == variant_id), None)
     if not variant or variant.get('status') != 'completed' or not variant.get('render_job_id'):
         raise FileNotFoundError('成片版本尚未完成或不存在')
+    job = completed_job(data, variant['render_job_id'])
+    snapshot = job.get('snapshot') if isinstance(job.get('snapshot'), dict) else {}
+    pkg_audience = (snapshot.get('packaging') or {}).get('audience_language') if isinstance(snapshot.get('packaging'), dict) else None
+    if not pkg_audience:
+        from backend.services.platform_strategy import platform_strategy
+        from backend.services.studio.packaging import effective_audience_language, source_language
+        src_lang = source_language([str(snapshot.get('title') or ''), str(snapshot.get('hook') or '')])
+        burned_lang = (data.get('generation') or {}).get('burned_caption_language') if isinstance(data.get('generation'), dict) else None
+        pkg_audience = effective_audience_language(
+            platform_strategy(variant['strategy_id']).audience_language,
+            src_lang,
+            burned_language=burned_lang,
+            requested_language=snapshot.get('language'),
+        )
     meta = export_meta(project_id, PREFIX + variant['render_job_id'])
     return {**meta, 'output_variant_id': variant_id, 'strategy_id': variant['strategy_id'], 'branding': variant.get('branding', {}),
-            'post': variant.get('post') or {}}
+            'audience_language': pkg_audience, 'post': variant.get('post') or {}}
 
 
 def cover_source_frame(project_id, job_id, revision, trace=None, *, context=None, exclude_time=None):

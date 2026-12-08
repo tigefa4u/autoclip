@@ -56,6 +56,8 @@ def save_production_checkpoint(
     """Atomically persist post-analysis drafts so restart or later budget expiry never loses them."""
     if not base_drafts:
         return False
+    from backend.core.project_cancellation import checkpoint
+    checkpoint(project_id)
     try:
         src_fp = pipeline_resume.source_fingerprint(Path(video))
     except OSError:
@@ -65,27 +67,29 @@ def save_production_checkpoint(
     if not isinstance(src_fp, dict) or src_fp.get('size', -1) < 0:
         return False
     path = _checkpoint_path(project_id)
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {
-            'schema_version': 1,
-            'saved_at': store.now(),
-            'source': src_fp,
-            'plan_key': _plan_key(plan),
-            'base_drafts': base_drafts,
-            'events': list(events or []),
-            'coverage': coverage,
-        }
-        tmp = path.with_name(f'{CHECKPOINT_NAME}.{uuid.uuid4().hex[:8]}.tmp')
+    with store.project_lock(project_id):
+        checkpoint(project_id)
         try:
-            tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding='utf-8')
-            os.replace(tmp, path)
-        finally:
-            tmp.unlink(missing_ok=True)
-        return True
-    except OSError as exc:
-        logger.debug('Skipped production checkpoint save for %s: %s', project_id, type(exc).__name__)
-        return False
+            path.parent.mkdir(parents=True, exist_ok=True)
+            payload = {
+                'schema_version': 1,
+                'saved_at': store.now(),
+                'source': src_fp,
+                'plan_key': _plan_key(plan),
+                'base_drafts': base_drafts,
+                'events': list(events or []),
+                'coverage': coverage,
+            }
+            tmp = path.with_name(f'{CHECKPOINT_NAME}.{uuid.uuid4().hex[:8]}.tmp')
+            try:
+                tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding='utf-8')
+                store._replace_state(tmp, path)
+            finally:
+                tmp.unlink(missing_ok=True)
+            return True
+        except OSError as exc:
+            logger.debug('Skipped production checkpoint save for %s: %s', project_id, type(exc).__name__)
+            return False
 
 
 def load_production_checkpoint(
@@ -255,20 +259,40 @@ def build_budget_rescue_drafts(
     if srt_path is None and duration is None:
         return [], [], None, None
 
-    # Delegate to #882's full audio-energy + subtitle local_fallback_slicer when merged.
-    try:
-        from backend.services.studio import local_fallback_slicer
-        if hasattr(local_fallback_slicer, 'build_local_fallback_drafts'):
-            drafts = local_fallback_slicer.build_local_fallback_drafts(
-                project_id=project_id,
-                video=Path(video),
-                srt_path=srt_path,
-                duration=duration,
-            )
-            if drafts:
-                return drafts, [], None, 'local_fallback'
-    except Exception:  # noqa: BLE001 - fall through to built-in deterministic slicer
-        pass
+    # Delegate to the full audio-energy + subtitle local_fallback_slicer when SRT is available.
+    if srt_path is not None:
+        try:
+            from backend.pipeline import local_fallback_slicer
+            from backend.utils.text_processor import TextProcessor
+
+            rows = TextProcessor.parse_srt(srt_path)
+            if rows:
+                clips = local_fallback_slicer.slice_locally(rows, video_path=Path(video))
+                drafts: list[dict] = []
+                for idx, clip in enumerate(clips or (), start=1):
+                    s = _parse_srt_seconds(str(clip.get('start_time') or ''))
+                    e = _parse_srt_seconds(str(clip.get('end_time') or ''))
+                    if e - s < 2.0:
+                        continue
+                    title = str(clip.get('generated_title') or clip.get('outline') or f'快速保底片段 {idx}').strip()
+                    drafts.append({
+                        'id': f'budget-rescue-{idx}-{uuid.uuid4().hex[:6]}',
+                        'title': title,
+                        'hook': '',
+                        'scenes': [{
+                            'id': f's{idx}',
+                            'label': title[:40],
+                            'start': round(max(0.0, s), 2),
+                            'end': round(max(s + 0.5, e), 2),
+                        }],
+                        'origin': 'local-budget-rescue',
+                        'fallback_origin': 'local_quick_cut',
+                        'subtitles': True,
+                    })
+                if drafts:
+                    return drafts, [], None, 'local_fallback'
+        except Exception:  # noqa: BLE001 - fall through to built-in deterministic slicer
+            pass
 
     drafts = _deterministic_srt_or_duration_drafts(Path(video), srt_path, duration)
     if drafts:

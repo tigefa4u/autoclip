@@ -43,19 +43,26 @@ class LLMManager:
         self.settings_file = settings_file or self._get_default_settings_file()
         self.current_provider: Optional[LLMProvider] = None
         self._init_error_type: Optional[str] = None
-        self._settings_mtime: Optional[float] = None
+        self._settings_mtime: Optional[tuple] = None
+        self._settings_stat: Optional[tuple] = None
         self._settings_hash = None
         self.settings = self._load_settings()
         self._initialize_provider()
 
-    def _current_settings_mtime(self):
+    def _current_settings_stat(self):
         from backend.services.ai_model_settings import path as ai_path
-        def stamp(path):
+
+        def stat_sig(path):
             try:
-                return path.stat().st_mtime_ns
+                st = path.stat()
+                return (st.st_mtime_ns, st.st_size, st.st_ino, st.st_ctime_ns)
             except OSError:
                 return None
-        return (stamp(self.settings_file), stamp(ai_path()))
+
+        return (stat_sig(self.settings_file), stat_sig(ai_path()))
+
+    def _current_settings_mtime(self):
+        return tuple(sig[0] if sig is not None else None for sig in self._current_settings_stat())
 
     def _current_settings_hash(self):
         from backend.services.ai_model_settings import path as ai_path
@@ -71,9 +78,10 @@ class LLMManager:
         而不是等重启。先构建新配置与提供商再原子切换，避免并发读取看到空值；仅在明确配置无效（ValueError）
         时清空旧提供商防止继续调用已删除连接，瞬时读取异常（OSError）则保留上一个可用路由。"""
         with _settings_lock:
+            stat_sig = self._current_settings_stat()
             mtime = self._current_settings_mtime()
-            content_hash = self._current_settings_hash()
-            if mtime != self._settings_mtime or content_hash != self._settings_hash:
+            prev_stat = getattr(self, "_settings_stat", None)
+            if mtime != self._settings_mtime or (prev_stat is not None and stat_sig != prev_stat):
                 logger.info("检测到 settings.json 变化，重新加载 LLM 配置")
                 prev_provider = self.current_provider
                 prev_settings = self.settings
@@ -94,6 +102,7 @@ class LLMManager:
                     self._route_identity = prev_identity
                     self._custom_request_options = prev_options
                     self._settings_mtime = prev_mtime
+                    self._settings_stat = prev_stat
                     self._settings_hash = prev_hash
                     raise
                 self.settings = new_settings
@@ -277,8 +286,9 @@ class LLMManager:
         self._route_identity = route_identity  # kept off settings: settings.json is saved verbatim
         self._custom_request_options = custom_request_options  # header secrets must stay out of legacy settings
         # Failed loads must remain retryable; never mark a broken assignment as loaded.
-        self._settings_mtime = self._current_settings_mtime()
-        self._settings_hash = self._current_settings_hash()
+        self._settings_stat = self._current_settings_stat()
+        self._settings_mtime = tuple(sig[0] if sig is not None else None for sig in self._settings_stat)
+        self._settings_hash = None
         return default_settings
 
     def _apply_local_preset(self, settings: Dict[str, Any]) -> None:
@@ -664,6 +674,18 @@ class LLMManager:
         saved = str(info.get("model") or getattr(provider, "model_name", "") or "").strip()
         asked = str(override).strip() if isinstance(override, str) and str(override).strip() else saved
         catalog, base, key = self._analysis_endpoint(route)
+        from backend.core.failure_codes import UserFacingError
+        from backend.services.model_settings_source import provider_model_mismatch_message
+        configured_provider = str(
+            route.settings.get("connection_provider")
+            or route.settings.get("cloud_preset")
+            or route.settings.get("llm_provider_preset")
+            or (info.get("provider") if isinstance(info, dict) else "")
+            or ""
+        ).strip().lower()
+        mismatch_msg = provider_model_mismatch_message(configured_provider, asked, base)
+        if mismatch_msg:
+            raise UserFacingError(mismatch_msg, code="invalid_input")
         headers = getattr(provider, 'kwargs', {}).get('http_headers')
         auth_options = {'extra_headers': headers} if headers else {}
         allow_substitute = route.settings.get("model_source") != "user"
@@ -733,12 +755,42 @@ class LLMManager:
         from backend.core.upstream_errors import UpstreamErrorType
         import time
 
+        from backend.core.provider_failover import (
+            backup_analysis_connections,
+            create_provider_for_backup,
+            emit_provider_failover,
+            should_failover_across_providers,
+        )
+        from backend.core.project_cancellation import JobStopped, ProjectDeleted, ServiceRestarted
+
         response_validator = kwargs.pop("response_validator", None)
         route = self._snapshot_call_route()
         settings = route.settings
         source = resolve_model_source(settings)
         candidates = candidates_for_call(settings)
         provider_slug = routing_provider_id(settings)
+        active_conn_id = str(settings.get("connection_id") or "")
+        from_slug = str(
+            settings.get("llm_provider_preset")
+            or settings.get("connection_provider")
+            or settings.get("llm_provider")
+            or "unknown"
+        ).strip().lower()
+        cached_backups: list[Any] | None = None
+
+        def _failover_backups() -> list[Any]:
+            nonlocal cached_backups
+            if cached_backups is None:
+                from backend.services import ai_model_settings as ai_mod
+                try:
+                    doc = ai_mod.load()
+                except Exception:  # noqa: BLE001
+                    doc = None
+                cached_backups = list(
+                    backup_analysis_connections(doc, active_conn_id, active_provider=from_slug)
+                )
+            return cached_backups
+
         last_error: Exception | None = None
         attempt = 0
         from backend.core.llm_emit import begin_logical_call
@@ -762,7 +814,7 @@ class LLMManager:
                         return raw_response
                     except Exception as error:
                         from backend.core.job_budget import JobDurationExceeded, promote_if_budget_spent
-                        if isinstance(error, JobDurationExceeded):
+                        if isinstance(error, (JobDurationExceeded, JobStopped, ProjectDeleted, ServiceRestarted)):
                             raise
                         promote_if_budget_spent(error)
                         last_error = error
@@ -783,13 +835,20 @@ class LLMManager:
                             budget = min(MAX_ATTEMPTS, max(1, max_retries))
                         else:
                             budget = max_attempts_for(info.error_type, max(1, max_retries))
+                        # Reserve one chunk call slot for cross-provider escape when verified backups exist
+                        # so retryable 429/503 loops on the primary do not exhaust CHUNK_CALL_CAP before failover.
+                        failover_reserve = (
+                            http_attempts_per_call()
+                            if (should_failover_across_providers(error) and _failover_backups())
+                            else 0
+                        )
                         more = index + 1 < len(candidates)
                         can_degrade = (
                             source == "preset"
                             and more
                             and not getattr(error, "_model_recovery_attempted", False)
                             and should_degrade_to_next(error)
-                            and chunk_http_remaining() >= http_attempts_per_call()
+                            and chunk_http_remaining() >= http_attempts_per_call() + failover_reserve
                         )
                         if can_degrade:
                             if retryable and attempt >= budget - 1:
@@ -798,7 +857,10 @@ class LLMManager:
                                         "LLM调用在%s次后失败（%s，retryable=%s）。",
                                         attempt + 1, kind, retryable,
                                     )
-                                raise
+                                # Primary retry budget exhausted: exit both loops cleanly so
+                                # cross-provider failover below can inspect last_error.
+                                can_degrade = False
+                                break
                             logger.warning(
                                 "upstream/model failure (%s) on %s, trying next same-provider candidate",
                                 kind,
@@ -815,7 +877,11 @@ class LLMManager:
                                 time.sleep(delay)
                             attempt += 1
                             break
-                        if not retryable or attempt >= budget - 1:
+                        if (
+                            not retryable
+                            or attempt >= budget - 1
+                            or (failover_reserve and chunk_http_remaining() < http_attempts_per_call() + failover_reserve)
+                        ):
                             if attempt:
                                 logger.error(
                                     "LLM调用在%s次后失败（%s，retryable=%s）。",
@@ -837,39 +903,57 @@ class LLMManager:
                 if last_error is not None and not can_degrade:
                     break
 
-            # Axe 5 (v1.7.0): Cross-provider escape chain across verified backup connections.
+            # Cross-provider escape chain across verified backup connections.
             if last_error is not None:
-                from backend.core.provider_failover import (
-                    backup_analysis_connections,
-                    create_provider_for_backup,
-                    emit_provider_failover,
-                    should_failover_across_providers,
-                )
                 if should_failover_across_providers(last_error):
-                    from backend.core.job_budget import ensure_clip_job_budget
+                    from backend.core.job_budget import (
+                        JobDurationExceeded,
+                        ensure_clip_job_budget,
+                        promote_if_budget_spent,
+                    )
                     from backend.core.project_cancellation import checkpoint
-                    from backend.services import ai_model_settings as ai_mod
-                    try:
-                        doc = ai_mod.load()
-                    except Exception:  # noqa: BLE001
-                        doc = None
-                    active_conn_id = str(settings.get("connection_id") or "")
-                    from_slug = str(
-                        settings.get("llm_provider_preset")
-                        or settings.get("connection_provider")
-                        or settings.get("llm_provider")
-                        or "unknown"
-                    ).strip().lower()
-                    backups = backup_analysis_connections(doc, active_conn_id, active_provider=from_slug)
-                    for backup in backups:
+                    from backend.core import llm_usage
+                    from backend.services.studio.failure_identity import connection_identity
+                    for backup in _failover_backups():
                         checkpoint()
                         ensure_clip_job_budget()
                         if not consume_chunk_call():
                             break
+                        backup_provider = None
                         try:
                             backup_provider = create_provider_for_backup(backup)
-                            backup_response = backup_provider.call(prompt, input_data, **kwargs)
+                            backup_base_url = str(
+                                getattr(backup_provider, "base_url", "")
+                                or getattr(backup.connection, "base_url", "")
+                                or ""
+                            )
+                            try:
+                                backup_identity = connection_identity(backup.connection, backup.model)
+                            except Exception:  # noqa: BLE001
+                                backup_identity = {}
+                            with llm_telemetry.bind_context(
+                                provider=backup.provider_slug,
+                                model=backup.model,
+                                base_url=backup_base_url,
+                                kind="text",
+                                identity=backup_identity,
+                            ):
+                                backup_response = backup_provider.call(prompt, input_data, **kwargs)
                             content = backup_response.content if hasattr(backup_response, "content") else str(backup_response)
+                            build_input = getattr(backup_provider, "_build_full_input", None)
+                            if callable(build_input):
+                                prompt_chars = len(build_input(prompt, input_data))
+                            else:
+                                prompt_chars = len(str(prompt or "")) + (len(str(input_data)) if input_data is not None else 0)
+                            llm_usage.set_last_finish_reason(getattr(backup_response, "finish_reason", None))
+                            llm_usage.record(
+                                getattr(backup_response, "model", None) or backup.model,
+                                getattr(backup_response, "usage", None),
+                                prompt_chars=prompt_chars,
+                                completion_chars=len(content or ""),
+                            )
+                            if callable(response_validator):
+                                response_validator(content)
                             call_note_same_provider_degrade(self)
                             emit_provider_failover(
                                 from_slug,
@@ -877,15 +961,32 @@ class LLMManager:
                                 reason=classify_http(last_error)[0].error_type.value,
                             )
                             return content
-                        except (JobDurationExceeded,):
+                        except (JobDurationExceeded, JobStopped, ProjectDeleted, ServiceRestarted):
                             raise
                         except Exception as backup_err:  # noqa: BLE001
+                            promote_if_budget_spent(backup_err)
                             logger.warning(
                                 "Cross-provider failover to %s failed: %s",
                                 backup.provider_slug,
                                 llm_telemetry.sanitize_exception_text(backup_err),
                             )
                             continue
+                        finally:
+                            if backup_provider is not None:
+                                close_fn = getattr(backup_provider, "close", None)
+                                if callable(close_fn):
+                                    try:
+                                        close_fn()
+                                    except Exception:  # noqa: BLE001
+                                        pass
+                                else:
+                                    sdk_client = getattr(backup_provider, "client", None)
+                                    sdk_close = getattr(sdk_client, "close", None) if sdk_client is not None else None
+                                    if callable(sdk_close):
+                                        try:
+                                            sdk_close()
+                                        except Exception:  # noqa: BLE001
+                                            pass
                 raise last_error
             raise RuntimeError("LLM candidate loop exhausted")
     

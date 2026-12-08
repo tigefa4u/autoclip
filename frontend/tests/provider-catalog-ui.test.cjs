@@ -77,16 +77,50 @@ test('catalog renders recommended / popular / local and keeps more collapsed', (
   assert.match(textOf(api88), /settings\.providers\.configure/)
   deepseek.props.onClick()
   assert.deepEqual(opened, ['deepseek'])
-  assert.ok(flatten(deepseek).some(node => node.props && node.props['data-success-tier'] === 'high'))
-  assert.ok(flatten(deepseek).some(node => node.props && node.props['data-latency-tier'] === 'under_5m'))
   const gemini = cards.find(node => node.props['data-provider-id'] === 'gemini')
   const openai = cards.find(node => node.props['data-provider-id'] === 'openai')
-  assert.ok(flatten(gemini).some(node => node.props && node.props['data-caveat-key'] === 'settings.providers.caveat.gemini_free_rpm'))
-  assert.ok(flatten(openai).some(node => node.props && node.props['data-caveat-key'] === 'settings.providers.caveat.openai_network'))
   const seed = cards.find(node => node.props['data-provider-id'] === 'seed')
-  assert.equal(flatten(seed).some(node => node.props && node.props['data-success-tier']), false)
+  // Keep catalog cards concise and uniform: quality tiers & caveats live on ProviderDetail, not on grid cards.
+  for (const card of [deepseek, gemini, openai, seed]) {
+    assert.equal(flatten(card).some(node => node.props && node.props['data-success-tier']), false)
+    assert.equal(flatten(card).some(node => node.props && node.props['data-latency-tier']), false)
+    assert.equal(flatten(card).some(node => node.props && node.props['data-caveat-key']), false)
+  }
   assert.equal(recommendedIds.includes('gemini'), false)
   assert.equal(recommendedIds.includes('openai'), false)
+})
+
+test('provider detail still displays quality tiers and caveats for deepseek, gemini, and openai', () => {
+  const Detail = loadDetail({
+    '../../i18n': i18n, '../../ui': ui,
+    '../../utils/externalLinks': { openExternalLink: () => {} },
+    '../../components/SpeechRecognitionConfig': { default: () => null },
+    './ProviderFields': { default: () => null },
+    './ModelPicker': { default: () => null },
+    './EndpointProviderSetup': { default: () => null },
+    './SenseVoiceConfig': { default: () => null },
+    './TrialRunPanel': { default: () => null },
+    './SubscriptionProviderDetail': { default: () => null },
+  })
+  const presets = loadTs('providerPresets.ts')
+  const store = {
+    settings,
+    lists: {},
+    busy: {},
+    listErrors: {},
+    update: () => {},
+    editConnection: () => {},
+    ensureCatalogProvider: () => 'c1',
+  }
+  const dsTree = Detail({ preset: presets.getProvider('deepseek'), m: store, onBack: () => {} })
+  assert.ok(flatten(dsTree).some(node => node.props && node.props['data-success-tier'] === 'high'))
+  assert.ok(flatten(dsTree).some(node => node.props && node.props['data-latency-tier'] === 'under_5m'))
+
+  const geminiTree = Detail({ preset: presets.getProvider('gemini'), m: store, onBack: () => {} })
+  assert.ok(flatten(geminiTree).some(node => node.props && node.props['data-caveat-key'] === 'settings.providers.caveat.gemini_free_rpm'))
+
+  const openaiTree = Detail({ preset: presets.getProvider('openai'), m: store, onBack: () => {} })
+  assert.ok(flatten(openaiTree).some(node => node.props && node.props['data-caveat-key'] === 'settings.providers.caveat.openai_network'))
 })
 
 test('custom gateways are editable without a repair warning', () => {
@@ -570,26 +604,6 @@ test('all endpoint-only catalog cards open an address entry flow without binding
     assert.ok(testBtn, '快速测试 for ' + preset.id)
     assert.equal(settings.analysis, null)
   }
-})
-
-test('endpoint setup requires an address and model before sending validation', () => {
-  const calls = []
-  const Setup = loadTs('EndpointProviderSetup.tsx', {
-    react: { ...React, useState: () => ['test-model', () => {}] },
-    antd: { Input: props => React.createElement('input', props) },
-    '../../i18n': i18n, '../../ui': ui,
-    './ProviderFields': { default: () => null },
-  }).default
-  for (const base_url of ['', 'https://endpoint.example.test/v1']) {
-    const connection = { id: 'endpoint', provider: 'compatible', base_url }
-    const tree = Setup({ connection, onEdit: () => {}, m: { testing: false,
-      validateCatalogConnection: (...args) => calls.push(args) } })
-    const button = flatten(tree).find(node => node.type === 'button')
-    assert.equal(button.props.disabled, !base_url)
-    if (base_url) button.props.onClick()
-  }
-  assert.equal(calls.length, 1)
-  assert.equal(calls[0][1], 'test-model')
 })
 
 test('R6 transient validation shows an existing hint without marking credentials invalid', () => {

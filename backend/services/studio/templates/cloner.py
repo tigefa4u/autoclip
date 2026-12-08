@@ -11,6 +11,7 @@ Pipeline:
 from __future__ import annotations
 
 import base64
+import hashlib
 import io
 import json
 import logging
@@ -134,7 +135,7 @@ def extract_reference_frames(video_path: Path, out_dir: Path, *, count: int = 6)
         try:
             raw = subprocess.check_output(
                 [ffprobe, '-v', 'error', '-show_entries', 'format=duration', '-of', 'default=noprint_wrappers=1:nokey=1', str(video_path)],
-                text=True, timeout=10,
+                text=True, encoding='utf-8', errors='replace', timeout=10,
             ).strip()
             val = float(raw)
             if val > 0.4:
@@ -149,7 +150,7 @@ def extract_reference_frames(video_path: Path, out_dir: Path, *, count: int = 6)
         proc = subprocess.run(
             [ff, '-y', '-hide_banner', '-loglevel', 'error', '-ss', str(ts), '-i', str(video_path),
              '-vframes', '1', '-vf', 'scale=360:-2', '-q:v', '4', str(dest)],
-            capture_output=True, text=True, timeout=20,
+            capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=20,
         )
         if proc.returncode == 0 and dest.is_file() and dest.stat().st_size > 0:
             frames.append(dest)
@@ -382,11 +383,71 @@ def make_unique_slug(name_en: str, *, user_root: Path | None = None) -> str:
     return cand
 
 
+def _safe_rmtree(path: Path, *, retries: int = 5, ignore_errors: bool = False) -> None:
+    """Remove a directory tree, tolerating brief Windows AV / video-player file locks."""
+    if not path.exists():
+        return
+    last_exc: OSError | None = None
+    for attempt in range(retries):
+        try:
+            shutil.rmtree(path)
+            return
+        except PermissionError as exc:
+            last_exc = exc
+        except OSError as exc:
+            if getattr(exc, 'winerror', None) not in {5, 32, 33, 145}:
+                if ignore_errors:
+                    return
+                raise
+            last_exc = exc
+        time.sleep(0.08 * (attempt + 1))
+    if ignore_errors:
+        shutil.rmtree(path, ignore_errors=True)
+        return
+    if last_exc is not None:
+        raise last_exc
+
+
+def _replace_with_retry(src: Path, dest: Path, *, retries: int = 5) -> None:
+    """Atomically replace a preview asset on Windows even while a player briefly holds it."""
+    if not src.exists():
+        return
+    last_exc: OSError | None = None
+    for attempt in range(retries):
+        try:
+            os.replace(src, dest)
+            return
+        except PermissionError as exc:
+            last_exc = exc
+        except OSError as exc:
+            if getattr(exc, 'winerror', None) not in {5, 32, 33}:
+                raise
+            last_exc = exc
+        time.sleep(0.08 * (attempt + 1))
+    try:
+        src.unlink(missing_ok=True)
+    except OSError:
+        pass
+    if last_exc is not None:
+        raise last_exc
+
+
 def synthesize_template_dir(template_id: str, bp: StyleBlueprint, dest_dir: Path) -> Path:
     """Deterministically generate a security-compliant, ACMotion-powered template directory."""
     bp = bp.normalized()
     if dest_dir.exists():
-        shutil.rmtree(dest_dir)
+        # Refresh in place so an open Windows <video> handle inside preview/ does not trigger
+        # PermissionError during refine/revert/save; clean stale non-preview entries safely.
+        for child in list(dest_dir.iterdir()):
+            if child.name == 'preview':
+                continue
+            try:
+                if child.is_dir():
+                    _safe_rmtree(child, ignore_errors=True)
+                else:
+                    child.unlink(missing_ok=True)
+            except OSError:
+                pass
     dest_dir.mkdir(parents=True, exist_ok=True)
     shutil.copy2(_shared_sdk_path(), dest_dir / 'ac-template-sdk.js')
 
@@ -629,7 +690,7 @@ def _probe_duration(video_path: Path) -> float:
     try:
         out = subprocess.check_output(
             [ffprobe, '-v', 'error', '-show_entries', 'format=duration', '-of', 'default=noprint_wrappers=1:nokey=1', str(video_path)],
-            text=True, timeout=10,
+            text=True, encoding='utf-8', errors='replace', timeout=10,
         ).strip()
         val = float(out)
         return val if val > 0 else 10.0
@@ -728,14 +789,84 @@ def render_clone_preview(
     mp4 = prev_dir / f'preview{suffix}.mp4'
     webm = prev_dir / f'preview{suffix}.webm'
     poster = prev_dir / f'poster{suffix}.webp'
+    token = uuid.uuid4().hex[:6]
+    mp4_tmp = prev_dir / f'.preview{suffix}.{token}.mp4'
+    webm_tmp = prev_dir / f'.preview{suffix}.{token}.webm'
+    poster_tmp = prev_dir / f'.poster{suffix}.{token}.webp'
     vf = 'scale=270:480:force_original_aspect_ratio=increase,crop=270:480,fps=24,format=yuv420p'
-    subprocess.run([ff, '-y', '-hide_banner', '-loglevel', 'error', '-i', str(rendered), '-an', '-vf', vf,
-                    '-c:v', 'libx264', '-preset', 'fast', '-crf', '28', '-movflags', '+faststart', str(mp4)], check=True)
-    subprocess.run([ff, '-y', '-hide_banner', '-loglevel', 'error', '-i', str(rendered), '-an', '-vf', vf,
-                    '-c:v', 'libvpx-vp9', '-b:v', '0', '-crf', '40', '-deadline', 'realtime', '-cpu-used', '6', str(webm)], check=True)
-    subprocess.run([ff, '-y', '-hide_banner', '-loglevel', 'error', '-ss', '1.8', '-i', str(rendered), '-vframes', '1',
-                    '-vf', 'scale=270:480', '-c:v', 'libwebp', '-quality', '80', str(poster)], check=True)
+    try:
+        subprocess.run([ff, '-y', '-hide_banner', '-loglevel', 'error', '-i', str(rendered), '-an', '-vf', vf,
+                        '-c:v', 'libx264', '-preset', 'fast', '-crf', '28', '-movflags', '+faststart', str(mp4_tmp)], check=True)
+        _replace_with_retry(mp4_tmp, mp4)
+        subprocess.run([ff, '-y', '-hide_banner', '-loglevel', 'error', '-i', str(rendered), '-an', '-vf', vf,
+                        '-c:v', 'libvpx-vp9', '-b:v', '0', '-crf', '40', '-deadline', 'realtime', '-cpu-used', '6', str(webm_tmp)], check=True)
+        _replace_with_retry(webm_tmp, webm)
+        subprocess.run([ff, '-y', '-hide_banner', '-loglevel', 'error', '-ss', '1.8', '-i', str(rendered), '-vframes', '1',
+                        '-vf', 'scale=270:480', '-c:v', 'libwebp', '-quality', '80', str(poster_tmp)], check=True)
+        _replace_with_retry(poster_tmp, poster)
+    finally:
+        for tmp_file in (mp4_tmp, webm_tmp, poster_tmp):
+            tmp_file.unlink(missing_ok=True)
     return {'mp4': mp4, 'webm': webm, 'poster': poster}
+
+
+def pack_template_archive(
+    folder: Path,
+    *,
+    prefix: str | None = None,
+    skip_en_previews: bool = False,
+) -> bytes:
+    """Pack a template directory into a deterministic .zip, bundling any referenced ../_shared/* assets."""
+    arc_prefix = prefix or folder.name
+    shared_dirs = [d.resolve() for d in (folder.parent / '_shared', registry.ASSET_ROOT / '_shared') if d.is_dir() and not d.is_symlink()]
+    files = sorted(
+        p
+        for p in folder.rglob('*')
+        if p.is_file()
+        and not any(part.startswith('.') or part in ('__MACOSX', '__pycache__') for part in p.relative_to(folder).parts)
+        and not (skip_en_previews and p.name.endswith(('_en.mp4', '_en.webm', '_en.webp')))
+    )
+    existing_digests: dict[str, str] = {}
+    bundled_shared: dict[str, Path] = {}
+
+    def _resolve_shared(shared_name: str) -> Path | None:
+        if shared_name in bundled_shared:
+            return bundled_shared[shared_name]
+        for sdir in shared_dirs:
+            cand = sdir / shared_name
+            if cand.is_file() and not cand.is_symlink() and cand.resolve().parent == sdir:
+                bundled_shared[shared_name] = cand
+                return cand
+        return None
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+        for path in files:
+            rel_parts = path.relative_to(folder).parts
+            rel = '/'.join(rel_parts)
+            raw_bytes = path.read_bytes()
+            if len(rel_parts) == 1 and path.suffix.lower() == '.html' and b'../_shared/' in raw_bytes:
+                html = raw_bytes.decode('utf-8')
+                html = re.sub(
+                    r'\.\./_shared/([A-Za-z0-9_.-]+)',
+                    lambda m: f'./{m.group(1)}' if _resolve_shared(m.group(1)) is not None else m.group(0),
+                    html,
+                )
+                raw_bytes = html.encode('utf-8')
+            existing_digests[rel] = hashlib.sha256(raw_bytes).hexdigest()
+            zi = zipfile.ZipInfo(f'{arc_prefix}/{rel}', date_time=(2026, 1, 1, 0, 0, 0))
+            zi.compress_type = zipfile.ZIP_DEFLATED
+            zf.writestr(zi, raw_bytes)
+        for shared_name, shared_path in sorted(bundled_shared.items()):
+            shared_bytes = shared_path.read_bytes()
+            if shared_name in existing_digests:
+                if existing_digests[shared_name] != hashlib.sha256(shared_bytes).hexdigest():
+                    raise ValueError(f'Shared asset collision in {folder.name}: {shared_name}')
+                continue
+            zi = zipfile.ZipInfo(f'{arc_prefix}/{shared_name}', date_time=(2026, 1, 1, 0, 0, 0))
+            zi.compress_type = zipfile.ZIP_DEFLATED
+            zf.writestr(zi, shared_bytes)
+    return buf.getvalue()
 
 
 def export_template_zip(template_id: str, *, user_root: Path | None = None) -> tuple[str, bytes]:
@@ -744,23 +875,11 @@ def export_template_zip(template_id: str, *, user_root: Path | None = None) -> t
     if loaded is None:
         raise UserFacingError(f'未找到模板: {template_id}')
     ver = loaded.spec.effective_meta().package_version
-    buf = io.BytesIO()
-    seen: set[str] = set()
-    with zipfile.ZipFile(buf, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
-        for f in sorted(loaded.root.rglob('*')):
-            if not f.is_file():
-                continue
-            rel = f.relative_to(loaded.root)
-            if any(part.startswith('.') or part == '__pycache__' for part in rel.parts):
-                continue
-            # Skip secondary preview_en files when exporting canonical pack
-            if rel.name.endswith('_en.mp4') or rel.name.endswith('_en.webm') or rel.name.endswith('_en.webp'):
-                continue
-            arc = f'{template_id}/{rel.as_posix()}'
-            if arc not in seen:
-                zf.write(f, arcname=arc)
-                seen.add(arc)
-    return f'{template_id}-{ver}.zip', buf.getvalue()
+    try:
+        raw = pack_template_archive(loaded.root, prefix=template_id, skip_en_previews=True)
+    except ValueError as exc:
+        raise UserFacingError(f'模板资源冲突，无法导出: {exc}') from exc
+    return f'{template_id}-{ver}.zip', raw
 
 
 # ---------------------------------------------------------------------------
@@ -962,25 +1081,16 @@ def save_clone_job(
 
     jdir = _job_dir(job_id)
     src_tpl = jdir / 'tpl' / tid
-    # Preserve existing previews while refreshing template.yaml with final bilingual name
-    prev_backup = jdir / '_prev_backup'
-    if (src_tpl / 'preview').is_dir():
-        if prev_backup.exists():
-            shutil.rmtree(prev_backup)
-        shutil.copytree(src_tpl / 'preview', prev_backup)
-
+    # synthesize_template_dir refreshes source files in place and preserves src_tpl/preview.
     synthesize_template_dir(tid, bp, src_tpl)
-    if prev_backup.is_dir():
-        shutil.copytree(prev_backup, src_tpl / 'preview', dirs_exist_ok=True)
-        shutil.rmtree(prev_backup, ignore_errors=True)
 
     spec = registry.load_folder(src_tpl)
     target_root = user_root if user_root is not None else registry.user_templates_root()
     target_root.mkdir(parents=True, exist_ok=True)
     final_dir = target_root / tid
     if final_dir.exists():
-        shutil.rmtree(final_dir)
-    shutil.copytree(src_tpl, final_dir)
+        _safe_rmtree(final_dir, ignore_errors=True)
+    shutil.copytree(src_tpl, final_dir, dirs_exist_ok=True)
     # Remove secondary _en previews from final installed folder
     for extra in ('preview_en.mp4', 'preview_en.webm', 'poster_en.webp'):
         (final_dir / 'preview' / extra).unlink(missing_ok=True)
