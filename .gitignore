@@ -80,6 +80,8 @@ data/output/
 data/backups/
 data/cache/
 data/shutdown_markers/
+data/diagnostics/
+data/.studio-store.lock
 backend/data/
 
 # 前端依赖与构建产物
